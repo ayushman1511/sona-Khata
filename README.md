@@ -35,6 +35,12 @@ In the app, click **Load synthetic demo**, or open an account yourself. Then:
 3. Untick **phone has network** to test offline use. Both sides keep writing, and the two copies merge when the network comes back.
 4. Tick **Make the next MOCK UPI call fail** to see a failure and an approved retry.
 
+### Deploying
+
+The app is static files with no build step, so any static host works. The repo root `index.html` forwards to `app/`. WebCrypto needs HTTPS, which every host below provides.
+- **GitHub Pages:** Settings → Pages → Source: *Deploy from a branch* → `main` / root. The app appears at `https://<user>.github.io/<repo>/`.
+- **Vercel / Netlify:** import the repo, framework *Other*, no build command, output directory = repo root.
+
 ### Configuration
 
 None is needed. The prototype reads no environment variables and calls no external services. [`.env.example`](.env.example) lists the keys the planned integrations will need (WhatsApp, Bhashini/AI4Bharat, an LLM, a database). Copy it to `.env` only when one of those is built; `.env` is git-ignored.
