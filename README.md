@@ -1,6 +1,6 @@
 # Sona Khata: a shared gold ledger for jewellers and karigars (prototype)
 
-*Sona Khata* means "gold account". **Live demo: https://sona-khata.vercel.app** (click *Load synthetic demo*). Submission material: [answers](docs/submission-answers.md) · [pitch deck (.pptx)](docs/Sona-Khata-pitch.pptx) · [pitch deck (.pdf)](docs/Sona-Khata-pitch.pdf)
+*Sona Khata* means "gold account". **Live demo: https://sona-khata.vercel.app** (click *Load synthetic demo*).
 
 **Tech4Bharat 2026 (JanAI Mass Entrepreneurship Challenge), Theme 2 Jeweltech, problem 2.2:**
 *"Gold given to karigars for job-work is tracked on trust, and disputes follow."*
