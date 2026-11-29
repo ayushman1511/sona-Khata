@@ -1,16 +1,20 @@
 // Jeweller PWA plus a simulated karigar phone, running in one browser for the demo.
 //
-// Each side keeps ITS OWN copy of the ledger (jChain = jeweller's device, kChain = karigar's phone)
-// and its own signing key. When "online", the copies are merged with mergeChains(). When the karigar
-// is set "offline", each side keeps writing locally and the copies merge on reconnect. This is the
-// same code path a real two-device deployment would use; only the transport is simulated.
+// A jeweller has many karigars. Each jeweller–karigar pair is one ACCOUNT with its own shared ledger.
+// Within an account, each side keeps ITS OWN copy (jChain = jeweller's device, kChain = karigar's
+// phone) and signs with its own key. When the karigar's phone is "online" the copies are merged with
+// mergeChains(); offline, each side keeps writing and the copies merge on reconnect. That is the same
+// code path a two-device deployment would use; only the transport is simulated.
+//
+// The jeweller uses ONE signing key across all his accounts. Each karigar has his own key.
 
 import * as L from '../src/core/ledger.js';
 import { generateKeyPair, randomNonce } from '../src/core/crypto.js';
 import { ApprovalGate } from '../src/core/gate.js';
 import { planActions } from '../src/core/agent.js';
+import { summarizePortfolio } from '../src/core/portfolio.js';
 import * as U from '../src/core/units.js';
-import { mockUpiPay, LABEL as UPI_LABEL } from '../src/mocks/upi.js';
+import { mockUpiPay } from '../src/mocks/upi.js';
 import { mockHuidLookup, LABEL as HUID_LABEL } from '../src/mocks/huid.js';
 import { mockUnderstand, LABEL as SPEECH_LABEL } from '../src/mocks/speech.js';
 import { messageFor, LABEL as WA_LABEL } from '../src/mocks/whatsapp.js';
@@ -18,19 +22,43 @@ import { load, save, clearAll } from './store.js';
 
 // ------------------------------------------------------------------ state
 const todayIso = () => new Date(Date.now() - new Date().getTimezoneOffset() * 60000).toISOString().slice(0, 10);
-let S = { keys: null, jChain: [], kChain: [], online: true, chat: [], lang: 'hi', vpa: 'karigar@mockupi', today: todayIso(), simFail: false, phoneTab: 'chat', conflicts: [], verify: null };
+const addDays = (iso, n) => new Date(Date.parse(iso) + n * 864e5).toISOString().slice(0, 10);
+
+// Fields that belong to the account currently on screen. They are swapped in and out of S.accounts.
+const ACC_FIELDS = ['keys', 'jChain', 'kChain', 'chat', 'lang', 'vpa', 'conflicts', 'online', 'prefs', 'spoken'];
+const freshAccountFields = () => ({ keys: null, jChain: [], kChain: [], chat: [], lang: 'hi', vpa: 'karigar@mockupi', conflicts: [], online: true, prefs: {}, spoken: [] });
+
+let S = {
+  ...freshAccountFields(),
+  accounts: {}, current: null, adding: false,
+  shop: null, jewellerKey: null,
+  today: todayIso(), simFail: false, phoneTab: 'chat', autoSpeak: false, verify: null,
+};
 const gate = new ApprovalGate({ onChange: () => render() });
 const seenKeys = new Set();
 let busy = false;
+let tour = null; // { step, account } while the guided tour runs
 
-const persist = () => save('state', { ...S, verify: null });
 const accountId = () => S.jChain[0]?.item.statement.account;
+const pick = (o, keys) => Object.fromEntries(keys.map((k) => [k, o[k]]));
+function stash() { if (S.current) S.accounts[S.current] = pick(S, ACC_FIELDS); }
+const persist = () => { stash(); return save('state', { ...S, verify: null }); };
+
+function switchTo(id) {
+  if (id === S.current) { S.adding = false; return; }
+  stash();
+  Object.assign(S, S.accounts[id]);
+  S.current = id; S.adding = false; S.verify = null; S.phoneTab = 'chat';
+}
+function startNewAccount() { stash(); Object.assign(S, freshAccountFields()); S.current = null; S.verify = null; }
 
 // ------------------------------------------------------------------ helpers
 const $ = (sel, root = document) => root.querySelector(sel);
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]);
 const short = (h) => h ? h.slice(0, 8) : '—';
 const fine = (ug) => `<span title="exact: ${U.formatFineUgExact(ug)}">${U.formatFineUg(ug)}</span>`;
+const fineOfIssue = (p) => p.gold.reduce((a, g) => a + g.grossMg * g.fineness, 0);
+const fineOfReturn = (p) => p.pieces.reduce((a, q) => a + (q.grossMg - (q.stoneMg ?? 0)) * q.fineness, 0) + p.scrap.reduce((a, q) => a + q.grossMg * q.fineness, 0);
 
 function toast(msg, err = false) {
   const t = $('#toast');
@@ -76,9 +104,27 @@ async function guarded(fn) {
   try { await fn(); } catch (e) { console.error(e); toast(e.message, true); } finally { busy = false; render(); }
 }
 
+// ------------------------------------------------------------------ speech (real browser text-to-speech)
+// Uses the device's own voices through the Web Speech API. This is real TTS, not a mock; quality and
+// language coverage depend on the device. Speech INPUT is still a mock (typed text, keyword matcher).
+const TTS_LANG = { hi: 'hi-IN', en: 'en-IN' };
+function speak(text, lang) {
+  if (!('speechSynthesis' in window)) { toast('This browser cannot speak aloud', true); return; }
+  const synth = window.speechSynthesis;
+  synth.cancel();
+  const u = new SpeechSynthesisUtterance(text);
+  u.lang = TTS_LANG[lang] ?? 'en-IN';
+  const voice = synth.getVoices().find((v) => v.lang?.toLowerCase().startsWith(lang));
+  if (voice) u.voice = voice;
+  else if (lang === 'hi') toast('No Hindi voice installed on this device; the default voice is used');
+  u.rate = 0.92;
+  synth.speak(u);
+}
+
 // ------------------------------------------------------------------ ledger plumbing
 async function signAs(party, type, payload, account = accountId()) {
-  const item = await L.createItem({ account, author: party, type, payload, privateKey: S.keys[party].privateKey });
+  const key = party === 'jeweller' ? S.jewellerKey : S.keys.karigar;
+  const item = await L.createItem({ account, author: party, type, payload, privateKey: key.privateKey });
   if (party === 'jeweller') S.jChain = await L.append(S.jChain, item);
   else S.kChain = await L.append(S.kChain, item);
   await sync();
@@ -98,64 +144,135 @@ async function sync() {
   S.kChain = r.chain;
 }
 
-function pushChat(from, text, mock = true) {
-  S.chat.push({ from, text, ts: new Date().toISOString(), mock });
-}
+function pushChat(from, text) { S.chat.push({ from, text, ts: new Date().toISOString() }); }
 
 const parseG = (v, name) => { try { return U.parseGramsToMg(v); } catch { throw new Error(`${name}: enter grams with up to 3 decimals, e.g. 10.250`); } };
 const parseInt10 = (v, name, min, max) => { const n = Number(v); if (!Number.isInteger(n) || n < min || n > max) throw new Error(`${name} must be a whole number ${min}–${max}`); return n; };
+const tryG = (v) => { try { return v ? U.parseGramsToMg(v) : null; } catch { return undefined; } };
 
 // ------------------------------------------------------------------ boot
 async function boot() {
   if ('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch((e) => console.warn('SW not registered', e));
   const saved = await load('state').catch(() => null);
-  if (saved) S = { ...S, ...saved, verify: null };
+  if (saved) {
+    S = { ...S, ...saved, verify: null };
+    // Migrate a save from the single-account version.
+    if (!saved.accounts && saved.jChain?.length) {
+      const id = saved.jChain[0].item.statement.account;
+      S.jewellerKey = saved.keys.jeweller;
+      S.shop = saved.jChain[0].item.statement.payload.parties.jeweller.name;
+      S.prefs = {}; S.spoken = [];
+      S.accounts = {}; S.current = id; stash();
+    }
+  }
   document.addEventListener('click', onClick);
   document.addEventListener('submit', onSubmit);
   document.addEventListener('change', onChange);
+  document.addEventListener('input', onInput);
+  if ('speechSynthesis' in window) window.speechSynthesis.getVoices(); // warm the voice list
   render();
 }
 
 // ------------------------------------------------------------------ render
 function render() {
   const root = $('#root');
-  if (!S.jChain.length) { root.innerHTML = renderSetup(); return; }
+  const hasAccounts = Object.keys(S.accounts).length > 0 || S.current;
+  if (!hasAccounts) { root.innerHTML = renderWelcome(); renderTour(); return; }
+  stash();
+  const dash = renderDashboard();
+  if (S.adding || !S.current) {
+    root.innerHTML = `<div>${dash}${renderSetup()}</div>${phonePlaceholder()}`;
+    renderTour(); return;
+  }
   const js = L.deriveState(S.jChain, { today: S.today });
   const ks = L.deriveState(S.kChain.length ? S.kChain : [], { today: S.today });
 
-  // Agent: plan, then register proposals with the gate (once per situation key).
+  // Agent: plan for THIS account, then register proposals with the gate (once per situation).
   const plan = js.accountOpen ? planActions(js, { today: S.today }) : [];
-  const live = new Set(plan.map((a) => a.key));
-  for (const a of plan) {
+  const keyed = plan.map((a) => ({ ...a, key: `${S.current}|${a.key}` }));
+  const live = new Set(keyed.map((a) => a.key));
+  for (const a of keyed) {
     if (seenKeys.has(a.key)) continue;
     seenKeys.add(a.key);
     gate.propose({ ...a, evidence: a.data?.evidence, run: runnerFor(a, js) });
   }
-  root.innerHTML = `<div>${renderJeweller(js, live)}</div>${renderPhone(ks)}`;
+  root.innerHTML = `<div>${dash}${renderJeweller(js, live)}</div>${renderPhone(ks)}`;
   const body = $('.phone .body'); if (body) body.scrollTop = body.scrollHeight;
+  autoSpeakNew(ks);
+  renderTour();
 }
 
-function renderSetup() {
+function renderWelcome() {
   return `<div>
-  <section class="card"><h2>Open a shared gold account <span class="sub">jeweller ↔ karigar</span></h2>
-    <p class="hint">This prototype runs both devices in one browser: a new signing key is made for the jeweller and one for the karigar's simulated phone.
-    In real use the karigar's key would live on his own phone (or with an assisted JanAI Café path; see README §Gaps).</p>
+  <section class="card hero">
+    <h2 style="font-size:22px">Sona Khata <span class="sub">one gold ledger that the jeweller and the karigar both sign</span></h2>
+    <p>New here? The guided tour plays one complete job in 9 short steps: issue gold → karigar confirms by voice → reminder → return → wastage review → settlement → payment. You'll see both phones update as it goes.</p>
+    <div class="row"><button class="big" data-act="tour-start">▶ Start the guided tour (2 min)</button>
+      <button class="ghost" data-act="seed">Load a demo shop with 3 karigars</button></div>
+    <p class="hint">All weights, names and amounts in the demos are <b>synthetic</b>.</p>
+  </section>
+  ${renderSetup(true)}</div>${phonePlaceholder()}`;
+}
+
+const phonePlaceholder = () => `<aside class="phone"><div class="bar"><div class="title">Karigar's phone</div><div class="s">appears when you open a karigar's account</div></div></aside>`;
+
+function renderSetup(first = false) {
+  return `<section class="card"><h2>${first ? 'Or start your own shop' : 'Add a karigar'} <span class="sub">opens a shared gold account</span></h2>
     <form class="grid" data-form="open">
-      <label>Shop name<input name="shop" required value="Demo Jewellers" /></label>
-      <label>Karigar name<input name="karigar" required value="Demo Karigar" /></label>
+      ${S.shop ? `<input type="hidden" name="shop" value="${esc(S.shop)}" />` : '<label>Shop name<input name="shop" required value="My Jewellers" /></label>'}
+      <label>Karigar name<input name="karigar" required placeholder="e.g. Ramesh" /></label>
       <label>Karigar's language<select name="lang"><option value="hi">Hindi</option><option value="en">English</option></select></label>
       <label>Karigar UPI ID <span class="tag mock">MOCK</span><input name="vpa" value="karigar@mockupi" /></label>
       <label>Wastage applies to<select name="basis"><option value="finished_net">finished net weight</option><option value="issued">gold issued</option></select></label>
       <label>Unused allowance<select name="mode"><option value="fixed">credited to karigar (fixed)</option><option value="capped">not credited (capped at actual loss)</option></select></label>
       <button>Create account</button>
+      ${!first ? '<button type="button" class="ghost" data-act="cancel-add">Cancel</button>' : ''}
     </form>
-    <p class="hint">Wastage basis and allowance handling vary by shop and are <b>open field-research questions</b>. Both are supported.</p>
-  </section>
-  <section class="card"><h2>Or load a demo <span class="tag bad">SYNTHETIC DATA</span></h2>
-    <p class="hint">Makes an account and two jobs (one returned with wastage above the allowance, one overdue) using invented test weights. Not field data.</p>
-    <button class="ghost" data-act="seed">Load synthetic demo</button>
-  </section></div>
-  <aside class="phone"><div class="bar"><div class="title">Karigar's phone</div><div class="s">appears once an account is opened</div></div></aside>`;
+    <p class="hint">A new signing key is made for the karigar's (simulated) phone. In real use it would live on his own phone. Wastage basis and allowance handling vary by shop; both are supported.</p>
+  </section>`;
+}
+
+function renderDashboard() {
+  const states = Object.entries(S.accounts).map(([id, a]) => ({ id, st: L.deriveState(a.jChain, { today: S.today }) }));
+  const { rows, totals } = summarizePortfolio(states.map((x) => x.st), { today: S.today });
+  const agentCount = (accId) => {
+    const st = states.find((x) => x.id === accId)?.st;
+    return st?.accountOpen ? planActions(st, { today: S.today }).length : 0;
+  };
+  const lang = { hi: 'Hindi', en: 'English' };
+  return `<section class="card" id="card-karigars">
+    <h2>${esc(S.shop ?? 'Your shop')}: karigars <span class="sub">sorted by what needs attention first</span>
+      <span style="flex:1"></span><button class="small" data-act="add-karigar">+ Add karigar</button></h2>
+    <div class="totals">
+      <div><div class="k">Gold out with karigars</div><div class="v">${fine(totals.goldOutUg)}</div></div>
+      <div><div class="k">Labour you owe</div><div class="v">${U.formatPaise(totals.cashOwedPaise)}</div></div>
+      <div><div class="k">Open jobs</div><div class="v">${totals.openJobs}</div></div>
+      <div><div class="k">Overdue</div><div class="v ${totals.overdue ? 'warnv' : ''}">${totals.overdue}</div></div>
+      <div><div class="k">Waiting for you</div><div class="v ${totals.waitingOnJeweller ? 'warnv' : ''}">${totals.waitingOnJeweller}</div></div>
+    </div>
+    <div style="overflow-x:auto"><table class="karigars"><thead><tr><th>Karigar</th><th class="num">Holds (fine)</th><th class="num">Labour owed</th><th class="num">Open jobs</th><th>Needs attention</th></tr></thead><tbody>
+    ${rows.map((r) => {
+      const n = agentCount(r.accountId);
+      const chips = [
+        !r.accountOpen && '<span class="tag pend">awaiting consent</span>',
+        r.overdue && `<span class="tag bad">${r.overdue} overdue</span>`,
+        r.customerRisk && `<span class="tag bad">wedding date close</span>`,
+        r.openDisputes && `<span class="tag bad">${r.openDisputes} dispute</span>`,
+        r.waitingOnJeweller && `<span class="tag pend">${r.waitingOnJeweller} for you</span>`,
+        r.reviewFlags && `<span class="tag pend">wastage review</span>`,
+        r.dueSoon && `<span class="tag pend">due soon</span>`,
+        r.waitingOnKarigar && `<span class="tag">${r.waitingOnKarigar} unconfirmed</span>`,
+        n && `<span class="tag rule">${n} agent suggestion${n > 1 ? 's' : ''}</span>`,
+      ].filter(Boolean).join(' ');
+      return `<tr class="${r.accountId === S.current && !S.adding ? 'on' : ''}" data-act="open-account" data-id="${r.accountId}">
+        <td><b>${esc(r.karigar)}</b><div class="hint">${lang[r.language] ?? ''}${r.nextDue ? ` · next due ${esc(r.nextDue)}` : ''}</div></td>
+        <td class="num">${r.goldUg < 0 ? `<span class="hint">you owe</span> ${fine(-r.goldUg)}` : fine(r.goldUg)}</td>
+        <td class="num">${U.formatPaise(Math.max(0, r.cashPaise))}</td>
+        <td class="num">${r.openJobs}</td>
+        <td>${chips || '<span class="hint">all clear</span>'}</td></tr>`;
+    }).join('')}
+    </tbody></table></div>
+  </section>`;
 }
 
 function balanceText(goldUg, cashPaise, viewer) {
@@ -173,8 +290,9 @@ function renderJeweller(s, live) {
   const b = balanceText(s.goldBalanceUg, s.cashBalancePaise, 'jeweller');
   const openJobs = s.jobs.filter((j) => j.issueStatus === 'approved' && !j.isFinal);
   const v = S.verify;
-  const actions = gate.list().filter((a) => (live.has(a.key) && ['awaiting_approval', 'running'].includes(a.status)) || a.status === 'failed');
-  const history = gate.list().filter((a) => ['done', 'rejected'].includes(a.status)).slice(-4).reverse();
+  const mine = (a) => a.key.startsWith(`${S.current}|`);
+  const actions = gate.list().filter((a) => mine(a) && ((live.has(a.key) && ['awaiting_approval', 'running'].includes(a.status)) || a.status === 'failed'));
+  const history = gate.list().filter((a) => mine(a) && ['done', 'rejected'].includes(a.status)).slice(-4).reverse();
   const waitingK = s.pending.filter((x) => x.waitingFor === 'karigar');
   const waitingJ = s.pending.filter((x) => x.waitingFor === 'jeweller');
 
@@ -183,12 +301,12 @@ function renderJeweller(s, live) {
     ${S.conflicts.map((c) => `<div class="mono">${esc(c.type)} ${short(c.id)}: ${esc(c.message)}</div>`).join('')} <button class="small ghost" data-act="clear-conflicts">Dismiss</button></div>` : ''}
   ${!s.accountOpen ? `<div class="banner warn">Waiting for <b>${esc(p.karigar.name)}</b> to accept the account and consent text on his phone →</div>` : ''}
 
-  <section class="card">
-    <h2>${esc(p.jeweller.name)} ↔ ${esc(p.karigar.name)} <span class="sub">jeweller app · shared ledger</span></h2>
+  <section class="card" id="card-account">
+    <h2>${esc(p.jeweller.name)} ↔ ${esc(p.karigar.name)} <span class="sub">shared ledger</span></h2>
     <div class="balances">
       <div class="bal"><div class="k">Fine gold balance</div><div class="v">${fine(Math.abs(s.goldBalanceUg))}</div><div class="x">${esc(b.g)}</div></div>
       <div class="bal"><div class="k">Cash (labour) balance</div><div class="v">${U.formatPaise(Math.abs(s.cashBalancePaise))}</div><div class="x">${esc(b.c)}</div></div>
-      <div class="bal"><div class="k">Ledger</div><div class="v mono" style="font-size:15px">${s.order.length} entries</div>
+      <div class="bal" id="card-verify"><div class="k">Ledger</div><div class="v mono" style="font-size:15px">${s.order.length} entries</div>
         <div class="x">head <span class="mono">${short(S.jChain.at(-1)?.hash)}</span> · ${v ? (v.ok ? '<span class="tag ok">verified</span>' : '<span class="tag bad">FAILED</span>') : 'not checked'}
         ${v?.same !== undefined ? (v.same ? ' · both copies identical' : ' · <b>copies differ</b> (karigar offline or unsynced)') : ''}</div>
         <div class="row" style="margin-top:6px"><button class="small ghost" data-act="verify">Verify both copies</button><button class="small ghost" data-act="export-j">Export JSON</button></div></div>
@@ -198,18 +316,18 @@ function renderJeweller(s, live) {
     <div class="row hint">
       <label class="inline">Demo date <input type="date" data-bind="today" value="${esc(S.today)}" /></label>
       <label class="inline">Karigar messages in <select data-bind="lang"><option value="hi" ${S.lang === 'hi' ? 'selected' : ''}>Hindi</option><option value="en" ${S.lang === 'en' ? 'selected' : ''}>English</option></select></label>
-      <button class="small danger" data-act="reset">Reset demo</button>
+      <button class="small danger" data-act="reset">Reset everything</button>
     </div>
   </section>
 
-  <section class="card">
+  <section class="card" id="card-agent">
     <h2>Case agent <span class="tag rule">RULE-BASED</span> <span class="sub">proposes next steps; nothing runs without your approval</span></h2>
     ${actions.length ? actions.map(renderAction).join('') : '<p class="hint">Nothing to do right now.</p>'}
     <label class="inline hint"><input type="checkbox" data-bind="simFail" ${S.simFail ? 'checked' : ''}/> Make the next <span class="tag mock">MOCK</span> UPI call fail (to test recovery)</label>
     ${history.length ? `<details style="margin-top:8px"><summary class="hint">Recent agent actions</summary>${history.map((a) => `<div class="hint">${a.status === 'done' ? '✔' : '✖'} ${esc(a.summary)} ${a.result && typeof a.result === 'string' ? `<span class="mono">${esc(a.result)}</span>` : ''}</div>`).join('')}</details>` : ''}
   </section>
 
-  <section class="card">
+  <section class="card" id="card-pending">
     <h2>Waiting for approval</h2>
     ${waitingJ.length ? `<p><b>Needs YOUR approval</b> (entered by the karigar):</p>${waitingJ.map((x) => `<div class="action gm"><b>${esc(x.type)}</b> ${describe(x.type, x.payload, s)}
       <div class="row" style="margin-top:6px"><button class="small" data-act="j-approve" data-id="${x.id}">Review &amp; approve</button><button class="small danger" data-act="j-reject" data-id="${x.id}">Reject…</button></div></div>`).join('')}` : ''}
@@ -217,11 +335,11 @@ function renderJeweller(s, live) {
     ${!waitingJ.length && !waitingK.length ? '<p class="hint">Nothing pending.</p>' : ''}
   </section>
 
-  ${s.disputes.length ? `<section class="card"><h2>Reviews &amp; disputes</h2>${s.disputes.map((d) => `<div class="action ${d.open ? 'gm' : ''}">
+  ${s.disputes.length ? `<section class="card" id="card-disputes"><h2>Reviews &amp; disputes</h2>${s.disputes.map((d) => `<div class="action ${d.open ? 'gm' : ''}">
     <b>${d.open ? 'Open' : 'Resolved'}</b>, raised by ${esc(d.by)} on entry <span class="mono">${short(d.target)}</span><div class="evidence">${esc(d.reason)}</div>
     ${d.open ? `<button class="small" data-act="resolve" data-id="${d.id}">Propose resolution…</button>` : ''}</div>`).join('')}</section>` : ''}
 
-  <section class="card">
+  <section class="card" id="card-jobs">
     <h2>Jobs <span class="sub">fine-gold reconciliation per job</span></h2>
     ${s.jobs.length ? `<div style="overflow-x:auto"><table><thead><tr><th>Design</th><th>Status</th><th class="num">Issued (fine)</th><th class="num">Returned (fine)</th><th class="num">Loss</th><th class="num">Allowance</th><th class="num">Balance</th><th class="num">Labour</th><th></th></tr></thead><tbody>
     ${s.jobs.map((j) => `<tr>
@@ -256,7 +374,7 @@ function statusTag(j) {
 
 function renderAction(a) {
   const ev = a.evidence?.lines;
-  return `<div class="action ${a.goldOrMoney ? 'gm' : ''} ${a.status === 'failed' ? 'failed' : ''}">
+  return `<div class="action ${a.goldOrMoney ? 'gm' : ''} ${a.status === 'failed' ? 'failed' : ''}" data-kind="${a.kind}">
     <div>${a.goldOrMoney ? '<span class="tag gm">GOLD / MONEY</span> ' : ''}${a.kind === 'PAY_VIA_UPI_MOCK' ? '<span class="tag mock">MOCK UPI</span> ' : ''}${a.kind.match(/CHASE|REMIND/) ? '<span class="tag mock">MOCK WHATSAPP</span> ' : ''}${esc(a.summary)}</div>
     ${ev ? `<div class="evidence">${ev.map(esc).join('<br>')}</div>` : ''}
     <div class="meta">Needs approval from: ${a.requires.join(', ')} · ${esc(a.status.replace('_', ' '))}${a.error ? ` · <b style="color:var(--bad)">${esc(a.error)}</b>` : ''}</div>
@@ -270,7 +388,7 @@ function describe(type, p, s) {
   const job = (id) => esc(s.jobs.find((j) => j.id === id)?.design ?? short(id));
   switch (type) {
     case 'OPEN_ACCOUNT': return 'open shared account + consent';
-    case 'ISSUE': return `${esc(p.design)}: ${p.gold.map((g) => `${U.formatMg(g.grossMg)} @ ${g.fineness}‰`).join(' + ')} = ${U.formatFineUg(p.gold.reduce((a, g) => a + g.grossMg * g.fineness, 0))} fine, wastage ${U.formatBp(p.wastageBp)}, due ${esc(p.dueDate)}`;
+    case 'ISSUE': return `${esc(p.design)}: ${p.gold.map((g) => `${U.formatMg(g.grossMg)} @ ${g.fineness}‰`).join(' + ')} = ${U.formatFineUg(fineOfIssue(p))} fine, wastage ${U.formatBp(p.wastageBp)}, due ${esc(p.dueDate)}`;
     case 'RETURN': return `${job(p.job)}: ${p.pieces.length} piece(s), ${p.scrap.length} scrap lot(s)${p.final ? ', final' : ''}`;
     case 'SETTLEMENT': return `labour ${U.formatPaise(p.cashBalancePaise)}, gold ${U.formatFineUg(p.goldBalanceUg)} fine (${p.goldAction.replace(/_/g, ' ')}), payable ${U.formatPaise(p.payablePaise)}`;
     case 'PAYMENT': return `${U.formatPaise(p.amountPaise)} via ${esc(p.method)} <span class="mono">${esc(p.reference)}</span>`;
@@ -282,39 +400,49 @@ function describe(type, p, s) {
   }
 }
 
+// Issue-form defaults are remembered per karigar (each karigar tends to get the same purity, wastage and rate).
+const ISSUE_DEFAULTS = { category: 'bangle', fineness: '995', form: 'bar', wastage: '2.5', lmode: 'per_gram', rate: '350' };
+const PURITIES = [['999', '24K 999'], ['995', '24K 995'], ['916', '22K'], ['750', '18K']];
+
 function renderForms(s, openJobs) {
-  const d = new Date(Date.parse(S.today) + 7 * 864e5).toISOString().slice(0, 10);
+  const P = { ...ISSUE_DEFAULTS, ...S.prefs };
+  const sel = (v, x) => (String(v) === String(x) ? 'selected' : '');
   return `
-  <section class="card"><h2>Issue gold to karigar <span class="tag gm">GOLD</span></h2>
+  <section class="card" id="card-issue"><h2>Issue gold to karigar <span class="tag gm">GOLD</span>
+    ${S.prefs.fineness ? '<span class="sub">last values for this karigar are filled in</span>' : ''}</h2>
     <form class="grid" data-form="issue">
       <label>Design / order<input name="design" required placeholder="e.g. 2 bangles, order 118" /></label>
-      <label>Category<select name="category">${['bangle', 'chain', 'ring', 'earring', 'necklace', 'other'].map((c) => `<option>${c}</option>`).join('')}</select></label>
-      <label>Gross weight (g)<input name="gross" inputmode="decimal" required placeholder="10.000" /></label>
-      <label>Purity (‰)<input name="fineness" inputmode="numeric" value="995" required /></label>
-      <label>Form<select name="form"><option value="bar">bar / pure</option><option value="wire">wire / sheet</option><option value="old_jewellery">old jewellery</option></select></label>
-      <label>Agreed wastage (%)<input name="wastage" inputmode="decimal" value="2.5" required /></label>
-      <label>Labour<select name="lmode"><option value="per_gram">per gram</option><option value="per_piece">per piece</option></select></label>
-      <label>Labour rate (₹)<input name="rate" inputmode="decimal" value="350" required /></label>
-      <label>Due date<input type="date" name="due" value="${d}" required /></label>
+      <label>Category<select name="category">${['bangle', 'chain', 'ring', 'earring', 'necklace', 'other'].map((c) => `<option ${sel(P.category, c)}>${c}</option>`).join('')}</select></label>
+      <label>Gross weight (g)<input name="gross" class="weight" inputmode="decimal" autocomplete="off" required placeholder="10.000" /></label>
+      <label>Purity (‰)<input name="fineness" inputmode="numeric" value="${esc(P.fineness)}" required />
+        <span class="chips">${PURITIES.map(([v, t]) => `<button type="button" class="chip ${String(P.fineness) === v ? 'on' : ''}" data-act="chip" data-field="fineness" data-id="${v}">${t}</button>`).join('')}</span></label>
+      <label>Form<select name="form"><option value="bar" ${sel(P.form, 'bar')}>bar / pure</option><option value="wire" ${sel(P.form, 'wire')}>wire / sheet</option><option value="old_jewellery" ${sel(P.form, 'old_jewellery')}>old jewellery</option></select></label>
+      <label>Agreed wastage (%)<input name="wastage" inputmode="decimal" value="${esc(P.wastage)}" required /></label>
+      <label>Labour<select name="lmode"><option value="per_gram" ${sel(P.lmode, 'per_gram')}>per gram</option><option value="per_piece" ${sel(P.lmode, 'per_piece')}>per piece</option></select></label>
+      <label>Labour rate (₹)<input name="rate" inputmode="decimal" value="${esc(P.rate)}" required /></label>
+      <label>Due date<input type="date" name="due" value="${addDays(S.today, 7)}" required />
+        <span class="chips">${[3, 7, 14].map((n) => `<button type="button" class="chip" data-act="chip" data-field="due" data-id="${addDays(S.today, n)}">+${n} days</button>`).join('')}</span></label>
       <label>Customer's occasion date (optional)<input type="date" name="cust" /></label>
+      <div class="preview" id="issue-preview">Type the weight to see the pure-gold value.</div>
       <button>Review &amp; sign…</button>
     </form>
-    <p class="hint">📷 <i>Read weight from a scale photo</i> is <b>not built yet</b> (planned AI component). Weights are typed for now.</p>
+    <p class="hint">📷 <i>Read weight from a scale photo</i> is <b>not built yet</b> (planned AI component). Weights are typed for now; "10" becomes 10.000 g.</p>
   </section>
 
-  <section class="card"><h2>Record a return <span class="tag gm">GOLD</span></h2>
+  <section class="card" id="card-return"><h2>Record a return <span class="tag gm">GOLD</span></h2>
     ${openJobs.length ? `<form class="grid" data-form="return">
       <label>Job<select name="job">${openJobs.map((j) => `<option value="${j.id}">${esc(j.design)} (due ${esc(j.dueDate)})</option>`).join('')}</select></label>
       <label>Piece label<input name="plabel" placeholder="bangle pair" /></label>
-      <label>Piece gross (g)<input name="pgross" inputmode="decimal" placeholder="10.900" /></label>
-      <label>Stones / enamel (g)<input name="pstone" inputmode="decimal" value="0" /></label>
+      <label>Piece gross (g)<input name="pgross" class="weight" inputmode="decimal" autocomplete="off" placeholder="10.900" /></label>
+      <label>Stones / enamel (g)<input name="pstone" class="weight" inputmode="decimal" value="0" /></label>
       <label>Piece purity (‰)<input name="pfine" inputmode="numeric" value="916" /></label>
       <label>HUID <span class="tag mock">MOCK check</span><input name="huid" placeholder="optional, 6 chars" /></label>
       <label>Scrap kind<select name="skind"><option value="filings">filings (lalli/bhuka)</option><option value="dust">dust</option><option value="unused">unused gold</option><option value="other">other</option></select></label>
-      <label>Scrap gross (g)<input name="sgross" inputmode="decimal" placeholder="0.150" /></label>
+      <label>Scrap gross (g)<input name="sgross" class="weight" inputmode="decimal" autocomplete="off" placeholder="0.150" /></label>
       <label>Scrap purity (‰)<input name="sfine" inputmode="numeric" value="916" /></label>
       <label class="inline"><input type="checkbox" name="sprov" checked /> scrap purity is an estimate (refiner will confirm)</label>
       <label class="inline"><input type="checkbox" name="final" checked /> this closes the job</label>
+      <div class="preview" id="return-preview">Type the weights to see what comes back in pure gold.</div>
       <button>Review &amp; sign…</button>
     </form><p class="hint">One piece row and one scrap lot per return in this prototype. Record several returns for more pieces.</p>` : '<p class="hint">No open jobs (an issue counts once the karigar approves it).</p>'}
   </section>
@@ -330,46 +458,106 @@ function renderForms(s, openJobs) {
     </form></details></section>`;
 }
 
+/** Live pure-gold preview while typing, so mistakes show before signing. */
+function updatePreviews() {
+  const issue = $('[data-form="issue"]');
+  if (issue) {
+    const out = $('#issue-preview');
+    const mg = tryG(issue.gross.value), f = Number(issue.fineness.value);
+    if (mg === null) out.innerHTML = 'Type the weight to see the pure-gold value.';
+    else if (mg === undefined) out.innerHTML = '<span class="badv">Weight must be grams with up to 3 decimals, e.g. 10.250</span>';
+    else if (!Number.isInteger(f) || f < 1 || f > 1000) out.innerHTML = '<span class="badv">Purity must be 1–1000 ‰</span>';
+    else out.innerHTML = `${U.formatMg(mg)} × ${f}‰ = <b>${U.formatFineUg(mg * f)} pure gold</b>`;
+    issue.querySelectorAll('.chip[data-field="fineness"]').forEach((c) => c.classList.toggle('on', c.dataset.id === issue.fineness.value));
+  }
+  const ret = $('[data-form="return"]');
+  if (ret) {
+    const out = $('#return-preview');
+    const pg = tryG(ret.pgross.value), ps = tryG(ret.pstone.value || '0'), sg = tryG(ret.sgross.value);
+    const pf = Number(ret.pfine.value), sf = Number(ret.sfine.value);
+    if ([pg, ps, sg].includes(undefined)) { out.innerHTML = '<span class="badv">Weights must be grams with up to 3 decimals</span>'; return; }
+    if (pg !== null && ps > pg) { out.innerHTML = '<span class="badv">Stones weigh more than the piece</span>'; return; }
+    const pieceUg = pg !== null ? (pg - (ps ?? 0)) * pf : 0, scrapUg = sg !== null ? sg * sf : 0;
+    out.innerHTML = pg === null && sg === null ? 'Type the weights to see what comes back in pure gold.'
+      : `Piece ${U.formatFineUg(pieceUg)} + scrap ${U.formatFineUg(scrapUg)} = <b>${U.formatFineUg(pieceUg + scrapUg)} pure gold back</b>`;
+  }
+}
+
 function renderPhone(ks) {
   const p = ks.parties ?? S.jChain[0].item.statement.payload.parties;
   const mine = ks.pending?.filter((x) => x.waitingFor === 'karigar') ?? [];
   const b = balanceText(ks.goldBalanceUg ?? 0, ks.cashBalancePaise ?? 0, 'karigar');
+  const hi = S.lang === 'hi';
   const tab = S.phoneTab;
   const chat = S.chat.map((m) => m.from === 'system'
     ? `<div class="bubble sys">${esc(m.text)}</div>`
-    : `<div class="bubble ${m.from === 'karigar' ? 'me' : ''}"><div class="who">${m.from === 'karigar' ? 'You (karigar)' : esc(p.jeweller.name)} · ${m.ts.slice(11, 16)}</div>${esc(m.text)}</div>`).join('');
+    : `<div class="bubble ${m.from === 'karigar' ? 'me' : ''}"><div class="who">${m.from === 'karigar' ? (hi ? 'आप' : 'You') : esc(p.jeweller.name)} · ${m.ts.slice(11, 16)}
+        ${m.from !== 'karigar' ? `<button class="speak" data-act="speak" data-text="${esc(m.text)}" title="Play aloud">🔊</button>` : ''}</div>${esc(m.text)}</div>`).join('');
   const cards = mine.map((x) => {
-    const extra = x.type === 'ISSUE' ? { jeweller: p.jeweller.name, fine: U.formatFineUg(x.payload.gold.reduce((a, g) => a + g.grossMg * g.fineness, 0)) }
-      : x.type === 'RETURN' ? { fine: U.formatFineUg(x.payload.pieces.reduce((a, q) => a + (q.grossMg - (q.stoneMg ?? 0)) * q.fineness, 0) + x.payload.scrap.reduce((a, q) => a + q.grossMg * q.fineness, 0)) } : {};
-    const m = messageFor(S.lang, x.type, x.payload, extra);
-    return `<div class="bubble"><div class="who">${esc(p.jeweller.name)} · 🔊 voice note <span class="tag mock">MOCK TTS</span></div>${esc(m?.text ?? x.type)}
-      <div class="acts"><button class="small" data-act="k-approve" data-id="${x.id}">✔ ${S.lang === 'hi' ? 'हाँ' : 'Yes'}</button><button class="small danger" data-act="k-reject" data-id="${x.id}">✖ ${S.lang === 'hi' ? 'नहीं' : 'No'}</button></div></div>`;
+    const m = messageFor(S.lang, x.type, x.payload, cardExtra(x, p));
+    const big = bigFigure(x);
+    return `<div class="bubble card-ask"><div class="who">${esc(p.jeweller.name)} · ${hi ? 'आवाज़ संदेश' : 'voice note'}
+        <button class="speak" data-act="speak" data-text="${esc(m?.text ?? '')}" title="Play aloud">🔊</button></div>
+      ${big ? `<div class="bigfig">${big}</div>` : ''}${esc(m?.text ?? x.type)}
+      <div class="acts big"><button class="yes" data-act="k-approve" data-id="${x.id}">✔ ${hi ? 'हाँ' : 'Yes'}</button><button class="no" data-act="k-reject" data-id="${x.id}">✖ ${hi ? 'नहीं' : 'No'}</button></div></div>`;
   }).join('');
 
   return `<aside class="phone" aria-label="Simulated karigar phone">
     <div class="bar"><div class="title">${esc(p.karigar.name)}'s phone ${S.online ? '' : '<span class="offline-pill">OFFLINE</span>'}</div>
-      <div class="s"><span class="tag mock">MOCK</span> ${esc(WA_LABEL)}</div>
-      <label class="inline" style="color:#fff;font-size:12px;margin-top:4px"><input type="checkbox" data-bind="online" ${S.online ? 'checked' : ''}/> phone has network</label></div>
-    <div class="tabs"><button class="${tab === 'chat' ? 'on' : ''}" data-act="tab" data-id="chat">WhatsApp</button><button class="${tab === 'khata' ? 'on' : ''}" data-act="tab" data-id="khata">${S.lang === 'hi' ? 'मेरा खाता' : 'My account'}</button></div>
+      <div class="s"><span class="tag mock">MOCK</span> ${esc(WA_LABEL)} · 🔊 uses this device's real voice</div>
+      <div class="row" style="gap:12px;margin-top:4px">
+        <label class="inline" style="color:#fff;font-size:12px"><input type="checkbox" data-bind="online" ${S.online ? 'checked' : ''}/> phone has network</label>
+        <label class="inline" style="color:#fff;font-size:12px"><input type="checkbox" data-bind="autoSpeak" ${S.autoSpeak ? 'checked' : ''}/> read new messages aloud</label></div></div>
+    <div class="tabs"><button class="${tab === 'chat' ? 'on' : ''}" data-act="tab" data-id="chat">WhatsApp${mine.length ? ` <span class="count">${mine.length}</span>` : ''}</button><button class="${tab === 'khata' ? 'on' : ''}" data-act="tab" data-id="khata">${hi ? 'मेरा खाता' : 'My account'}</button></div>
     <div class="body">
-    ${tab === 'chat' ? `${chat}${cards}${!S.online ? '<div class="bubble sys">No network. Your replies are saved on this phone and sent when the network returns.</div>' : ''}`
-    : `<div class="bubble sys">This is your <b>full account</b>. Your phone keeps its own copy and checks every signature itself.</div>
-      <div class="bubble"><div class="who">Gold</div><b>${esc(b.g)}</b> <span class="hint">(fine)</span></div>
-      <div class="bubble"><div class="who">Money</div><b>${esc(b.c)}</b></div>
-      ${(ks.jobs ?? []).filter((j) => j.issuedFineUg !== undefined).map((j) => `<div class="bubble"><div class="who">${esc(j.design)} · due ${esc(j.dueDate)}</div>
-        Issued ${fine(j.issuedFineUg)} · returned ${fine(j.returnedFineUg)}<br>${j.isFinal
-          ? `Wastage ${fine(j.lossUg)} (${U.formatBp(Math.abs(j.lossBp))}) · allowed ${fine(j.allowanceUg)}`
-          : `In progress: ${fine(j.issuedFineUg - j.returnedFineUg)} fine is with you`}<br>Labour ${U.formatPaise(j.labourPaise)}
+    ${tab === 'chat' ? `${chat}${cards}${!S.online ? `<div class="bubble sys">${hi ? 'नेटवर्क नहीं है। आपके जवाब फ़ोन में सेव हैं, नेटवर्क आते ही भेज दिए जाएँगे।' : 'No network. Your replies are saved on this phone and sent when the network returns.'}</div>` : ''}`
+    : `<div class="bubble sys">${hi ? 'यह आपका <b>पूरा खाता</b> है। आपका फ़ोन अपनी कॉपी रखता है और हर दस्तख़त खुद जाँचता है।' : 'This is your <b>full account</b>. Your phone keeps its own copy and checks every signature itself.'}</div>
+      <div class="bubble"><div class="who">${hi ? 'सोना (शुद्ध)' : 'Gold (fine)'}</div><div class="bigfig">${fine(Math.abs(ks.goldBalanceUg ?? 0))}</div>${esc(b.g)}</div>
+      <div class="bubble"><div class="who">${hi ? 'पैसे' : 'Money'}</div><div class="bigfig">${U.formatPaise(Math.abs(ks.cashBalancePaise ?? 0))}</div>${esc(b.c)}</div>
+      ${(ks.jobs ?? []).filter((j) => j.issuedFineUg !== undefined).map((j) => `<div class="bubble"><div class="who">${esc(j.design)} · ${hi ? 'तारीख' : 'due'} ${esc(j.dueDate)}</div>
+        ${hi ? 'मिला' : 'Issued'} ${fine(j.issuedFineUg)} · ${hi ? 'लौटाया' : 'returned'} ${fine(j.returnedFineUg)}<br>${j.isFinal
+          ? `${hi ? 'छीजत' : 'Wastage'} ${fine(j.lossUg)} (${U.formatBp(Math.abs(j.lossBp))}) · ${hi ? 'छूट' : 'allowed'} ${fine(j.allowanceUg)}`
+          : `${hi ? 'काम चालू: आपके पास' : 'In progress: with you'} ${fine(j.issuedFineUg - j.returnedFineUg)}`}<br>${hi ? 'मजदूरी' : 'Labour'} ${U.formatPaise(j.labourPaise)}
         ${(j.flags || []).map((f) => `<span class="flag">⚑ ${esc(f.text)}</span>`).join('')}
-        <div class="acts"><button class="small ghost" data-act="k-dispute" data-id="${j.id}">I disagree…</button></div></div>`).join('')}
-      ${(ks.settlements ?? []).map((st) => `<div class="bubble"><div class="who">Settlement</div>Payable ${U.formatPaise(st.payablePaise)} · paid ${U.formatPaise(st.paidPaise)}</div>`).join('')}
-      <div class="bubble"><button class="small ghost" data-act="export-k">Download my account (JSON)</button></div>`}
+        <div class="acts"><button class="small ghost" data-act="k-dispute" data-id="${j.id}">${hi ? 'मैं सहमत नहीं…' : 'I disagree…'}</button></div></div>`).join('')}
+      ${(ks.settlements ?? []).map((st) => `<div class="bubble"><div class="who">${hi ? 'हिसाब' : 'Settlement'}</div>${hi ? 'देय' : 'Payable'} ${U.formatPaise(st.payablePaise)} · ${hi ? 'मिला' : 'paid'} ${U.formatPaise(st.paidPaise)}</div>`).join('')}
+      <div class="bubble"><button class="small ghost" data-act="export-k">${hi ? 'मेरा खाता डाउनलोड करें (JSON)' : 'Download my account (JSON)'}</button></div>`}
     </div>
     <form class="compose" data-form="voice">
-      <div class="hint" style="margin-bottom:4px">🎤 <span class="tag mock">MOCK SPEECH</span> type what the karigar says, e.g. "haan", "nahi, 9.950 mila tha", "do din aur"</div>
-      <div class="row"><input name="said" autocomplete="off" placeholder="${S.lang === 'hi' ? 'हाँ / नहीं / काम की खबर…' : 'yes / no / progress…'}" /><button>Send</button></div>
+      <div class="hint" style="margin-bottom:4px">🎤 <span class="tag mock">MOCK SPEECH INPUT</span> type what the karigar says, e.g. "haan", "nahi, 9.950 mila tha", "do din aur"</div>
+      <div class="row"><input name="said" autocomplete="off" placeholder="${hi ? 'हाँ / नहीं / काम की खबर…' : 'yes / no / progress…'}" /><button>Send</button></div>
     </form>
   </aside>`;
+}
+
+function cardExtra(x, p) {
+  if (x.type === 'ISSUE') return { jeweller: p.jeweller.name, fine: U.formatFineUg(fineOfIssue(x.payload)) };
+  if (x.type === 'RETURN') return { fine: U.formatFineUg(fineOfReturn(x.payload)) };
+  return {};
+}
+
+/** The one number the karigar must check, shown large. */
+function bigFigure(x) {
+  const p = x.payload, hi = S.lang === 'hi';
+  switch (x.type) {
+    case 'ISSUE': return `${U.formatMg(p.gold.reduce((a, g) => a + g.grossMg, 0))} <small>→ ${U.formatFineUg(fineOfIssue(p))} ${hi ? 'शुद्ध' : 'fine'}</small>`;
+    case 'RETURN': return `${U.formatFineUg(fineOfReturn(p))} <small>${hi ? 'शुद्ध वापस' : 'fine returned'}</small>`;
+    case 'SETTLEMENT': return `${U.formatPaise(p.payablePaise)} <small>${hi ? 'मजदूरी' : 'labour'}</small>`;
+    case 'PAYMENT': return `${U.formatPaise(p.amountPaise)} <small>${hi ? 'भेजे गए' : 'sent'}</small>`;
+    case 'REFINER_RESULT': return `${U.formatFineUg(p.recoveredFineUg)} <small>${hi ? 'शुद्ध' : 'fine'}</small>`;
+    default: return '';
+  }
+}
+
+/** If "read new messages aloud" is on, speak each newly arrived request once. */
+function autoSpeakNew(ks) {
+  if (!S.autoSpeak) return;
+  const p = ks.parties; if (!p) return;
+  const next = (ks.pending ?? []).find((x) => x.waitingFor === 'karigar' && !S.spoken.includes(x.id));
+  if (!next) return;
+  S.spoken.push(next.id);
+  const m = messageFor(S.lang, next.type, next.payload, cardExtra(next, p));
+  if (m) speak(m.text, S.lang);
 }
 
 // ------------------------------------------------------------------ agent action runners (run only after gate approval)
@@ -426,14 +614,22 @@ async function onClick(e) {
   const s = () => L.deriveState(S.jChain, { today: S.today });
   const H = {
     seed: () => guarded(seedDemo),
-    reset: () => guarded(async () => { if (await dialog({ title: 'Reset demo?', lines: ['Deletes both ledger copies and keys from this browser.'], ok: 'Delete everything', danger: true })) { await clearAll(); location.reload(); } }),
+    'tour-start': () => guarded(tourStart),
+    'tour-next': () => guarded(tourNext),
+    'tour-end': () => { tour = null; render(); },
+    'add-karigar': () => { S.adding = true; render(); },
+    'cancel-add': () => { S.adding = false; render(); },
+    'open-account': () => { switchTo(id); persist(); render(); window.scrollTo({ top: 0 }); },
+    chip: () => {
+      const form = el.closest('form');
+      form[el.dataset.field].value = id;
+      updatePreviews();
+    },
+    speak: () => speak(el.dataset.text, S.lang),
+    reset: () => guarded(async () => { if (await dialog({ title: 'Reset everything?', lines: ['Deletes every karigar account, both ledger copies and all keys from this browser.'], ok: 'Delete everything', danger: true })) { await clearAll(); location.reload(); } }),
     tab: () => { S.phoneTab = id; render(); },
     'clear-conflicts': () => { S.conflicts = []; persist(); render(); },
-    verify: () => guarded(async () => {
-      const a = await L.verifyChain(S.jChain), b = await L.verifyChain(S.kChain);
-      S.verify = { ok: a.ok && b.ok, errors: [...a.errors, ...b.errors], same: a.head === b.head };
-      toast(S.verify.ok ? `Both copies verified (${a.length} / ${b.length} records). ${S.verify.same ? 'Identical heads.' : 'Heads differ: sync pending.'}` : 'Verification FAILED', !S.verify.ok);
-    }),
+    verify: () => guarded(doVerify),
     'export-j': () => download(`ledger-jeweller-${accountId()}.json`, S.jChain),
     'export-k': () => download(`my-account-${accountId()}.json`, S.kChain),
     'gate-approve': () => guarded(() => gate.approve(id, 'jeweller')),
@@ -468,6 +664,12 @@ async function onClick(e) {
   H[act]?.();
 }
 
+async function doVerify() {
+  const a = await L.verifyChain(S.jChain), b = await L.verifyChain(S.kChain);
+  S.verify = { ok: a.ok && b.ok, errors: [...a.errors, ...b.errors], same: a.head === b.head };
+  toast(S.verify.ok ? `Both copies verified (${a.length} / ${b.length} records). ${S.verify.same ? 'Identical heads.' : 'Heads differ: sync pending.'}` : 'Verification FAILED', !S.verify.ok);
+}
+
 async function karigarDecide(id, yes, said) {
   pushChat('karigar', said);
   if (yes) await signAs('karigar', 'APPROVE', { target: id });
@@ -475,7 +677,18 @@ async function karigarDecide(id, yes, said) {
   await persist();
 }
 
+function onInput(e) {
+  if (e.target.closest('[data-form="issue"], [data-form="return"]')) updatePreviews();
+}
+
 function onChange(e) {
+  // "10" -> "10.000": normalise weights when the field is left.
+  if (e.target.classList?.contains('weight')) {
+    const mg = tryG(e.target.value);
+    if (typeof mg === 'number') e.target.value = U.formatMg(mg).replace(' g', '');
+    updatePreviews();
+    return;
+  }
   const k = e.target.dataset?.bind;
   if (!k) return;
   if (k === 'online') {
@@ -488,6 +701,7 @@ function onChange(e) {
     return;
   }
   S[k] = e.target.type === 'checkbox' ? e.target.checked : e.target.value;
+  if (k === 'autoSpeak' && S.autoSpeak) S.spoken = []; // start fresh: read the current request
   persist(); render();
 }
 
@@ -506,15 +720,17 @@ async function onSubmit(e) {
         wastageBp: U.parsePercentToBp(f.wastage), labour: { mode: f.lmode, ratePaise: U.parseRupeesToPaise(f.rate) }, dueDate: f.due,
         ...(f.cust ? { customerDate: f.cust } : {}),
       };
-      const fu = payload.gold[0].grossMg * payload.gold[0].fineness;
+      const fu = fineOfIssue(payload);
       const ok = await confirmSign('jeweller', 'Issue gold?', [
         `${esc(payload.design)} (${esc(payload.category)})`,
         `${U.formatMg(payload.gold[0].grossMg)} × ${payload.gold[0].fineness}‰ = <b>${U.formatFineUg(fu)} fine</b> <span class="hint">(${U.formatFineUgExact(fu)})</span>`,
         `Wastage allowance ${U.formatBp(payload.wastageBp)} · labour ${U.formatPaise(payload.labour.ratePaise)} ${payload.labour.mode.replace('_', ' ')} · due ${esc(payload.dueDate)}`]);
       if (!ok) return;
-      const id = await signAs('jeweller', 'ISSUE', payload);
+      await signAs('jeweller', 'ISSUE', payload);
+      S.prefs = { category: f.category, fineness: f.fineness, form: f.form, wastage: f.wastage, lmode: f.lmode, rate: f.rate };
+      await persist();
       if (!S.online) toast("Saved. The karigar's phone is offline, so he will see it when it reconnects.");
-      form.reset(); return id;
+      return;
     }
     if (kind === 'return') {
       const pieces = f.pgross ? [{ label: f.plabel || 'piece', grossMg: parseG(f.pgross, 'Piece gross'), stoneMg: parseG(f.pstone || '0', 'Stones'), fineness: parseInt10(f.pfine, 'Piece purity', 1, 1000) }] : [];
@@ -525,13 +741,12 @@ async function onSubmit(e) {
       }
       const scrap = f.sgross ? [{ kind: f.skind, grossMg: parseG(f.sgross, 'Scrap gross'), fineness: parseInt10(f.sfine, 'Scrap purity', 1, 1000), provisional: !!f.sprov }] : [];
       const payload = { job: f.job, pieces, scrap, final: !!f.final };
-      const pf = pieces.reduce((a, q) => a + (q.grossMg - q.stoneMg) * q.fineness, 0), sf = scrap.reduce((a, q) => a + q.grossMg * q.fineness, 0);
       const ok = await confirmSign('jeweller', 'Record return?', [
         ...pieces.map((q) => `${esc(q.label)}: ${U.formatMg(q.grossMg)} − stones ${U.formatMg(q.stoneMg)} = ${U.formatMg(q.grossMg - q.stoneMg)} × ${q.fineness}‰ = <b>${U.formatFineUg((q.grossMg - q.stoneMg) * q.fineness)} fine</b>${q.huid ? ` · HUID ${esc(q.huid)} <span class="tag mock">MOCK</span>` : ''}`),
         ...scrap.map((q) => `${q.kind}: ${U.formatMg(q.grossMg)} × ${q.fineness}‰ = <b>${U.formatFineUg(q.grossMg * q.fineness)} fine</b>${q.provisional ? ' (estimate until refiner)' : ''}`),
-        `Total returned: <b>${U.formatFineUg(pf + sf)} fine</b>${payload.final ? ' · closes the job' : ''}`]);
+        `Total returned: <b>${U.formatFineUg(fineOfReturn(payload))} fine</b>${payload.final ? ' · closes the job' : ''}`]);
       if (!ok) return;
-      await signAs('jeweller', 'RETURN', payload); form.reset(); return;
+      await signAs('jeweller', 'RETURN', payload); return;
     }
     if (kind === 'opening') {
       const neg = (v) => v.trim().startsWith('-');
@@ -549,8 +764,7 @@ async function onSubmit(e) {
       const u = mockUnderstand(said);
       if ((u.intent === 'approve' || u.intent === 'reject') && mine.length) {
         // Voice yes/no applies to the OLDEST waiting entry only, which is the one shown first on the phone.
-        if (u.intent === 'approve') await karigarDecide(mine[0].id, true, said);
-        else await karigarDecide(mine[0].id, false, said);
+        await karigarDecide(mine[0].id, u.intent === 'approve', said);
         toast(`${SPEECH_LABEL}: understood "${u.intent}" for ${mine[0].type}`);
       } else {
         pushChat('karigar', said);
@@ -564,32 +778,151 @@ async function onSubmit(e) {
 }
 
 async function openAccount(f) {
-  S.keys = { jeweller: await generateKeyPair(), karigar: await generateKeyPair() };
-  S.lang = f.lang; S.vpa = f.vpa || 'karigar@mockupi'; S.chat = []; S.jChain = []; S.kChain = [];
+  startNewAccount();
+  if (!S.jewellerKey) S.jewellerKey = await generateKeyPair();
+  if (!S.shop) S.shop = f.shop;
+  S.keys = { karigar: await generateKeyPair() };
+  S.lang = f.lang; S.vpa = f.vpa || 'karigar@mockupi';
   const consentText = f.lang === 'hi'
     ? 'इसमें सिर्फ़ हमारे काम का वज़न, तारीख और पैसे दर्ज होंगे।'
     : 'Only weights, dates and amounts for our job-work are stored.';
-  const payload = { parties: { jeweller: { name: f.shop, publicJwk: S.keys.jeweller.publicJwk }, karigar: { name: f.karigar, publicJwk: S.keys.karigar.publicJwk, language: f.lang } },
+  const payload = { parties: { jeweller: { name: S.shop, publicJwk: S.jewellerKey.publicJwk }, karigar: { name: f.karigar, publicJwk: S.keys.karigar.publicJwk, language: f.lang } },
     terms: { wastageBasis: f.basis, allowanceMode: f.mode }, consent: { text: consentText, language: f.lang } };
-  await signAs('jeweller', 'OPEN_ACCOUNT', payload, `acct-${randomNonce()}`);
+  const acct = `acct-${randomNonce()}`;
+  await signAs('jeweller', 'OPEN_ACCOUNT', payload, acct);
+  S.current = acct; S.adding = false;
   pushChat('system', 'Account created. Waiting for the karigar to accept on his phone.');
+  await persist();
+  return acct;
+}
+
+/** Synthetic demo shop with three karigars in different situations. Invented weights, real signed code paths. */
+async function seedDemo() {
+  if (!S.shop) S.shop = 'Demo Jewellers (synthetic)';
+  const T = S.today;
+  const k = (id) => signAs('karigar', 'APPROVE', { target: id });
+  const base = { vpa: 'karigar@mockupi', basis: 'finished_net', mode: 'fixed' };
+
+  // 1. Imran: opening balance from an old bahi page, one job due next week. All calm.
+  await openAccount({ ...base, karigar: 'Imran (demo)', lang: 'en' });
+  await k(S.jChain[0].item.id);
+  await k(await signAs('jeweller', 'OPENING_BALANCE', { goldUg: 1_250_000, cashPaise: 80_000, source: 'bahi_page', note: 'page 14, carried forward' }));
+  await k(await signAs('jeweller', 'ISSUE', { design: 'Ring set, order D-5', category: 'ring', gold: [{ grossMg: 6_200, fineness: 916, form: 'old_jewellery' }], wastageBp: 200, labour: { mode: 'per_piece', ratePaise: 60_000 }, dueDate: addDays(T, 6) }));
+  pushChat('system', 'SYNTHETIC demo data: all names and weights are invented.');
+
+  // 2. Sujoy: one returned job within allowance (labour owed), one new issue he has not confirmed yet.
+  await openAccount({ ...base, karigar: 'Sujoy (demo)', lang: 'hi' });
+  await k(S.jChain[0].item.id);
+  const s1 = await signAs('jeweller', 'ISSUE', { design: 'Earrings, order D-3', category: 'earring', gold: [{ grossMg: 8_000, fineness: 995, form: 'wire' }], wastageBp: 250, labour: { mode: 'per_gram', ratePaise: 30_000 }, dueDate: addDays(T, -1) });
+  await k(s1);
+  await k(await signAs('jeweller', 'RETURN', { job: s1, final: true, pieces: [{ label: 'earring pair', grossMg: 8_520, stoneMg: 120, fineness: 916 }], scrap: [{ kind: 'filings', grossMg: 90, fineness: 916, provisional: false }] }));
+  await signAs('jeweller', 'ISSUE', { design: 'Necklace, order D-4', category: 'necklace', gold: [{ grossMg: 22_000, fineness: 995, form: 'bar' }], wastageBp: 300, labour: { mode: 'per_gram', ratePaise: 40_000 }, dueDate: addDays(T, 12) });
+  pushChat('system', 'SYNTHETIC demo data: all names and weights are invented.');
+
+  // 3. Ramesh: wastage above the allowance on one job, another overdue with a wedding close.
+  await openAccount({ ...base, karigar: 'Ramesh (demo)', lang: 'hi' });
+  await k(S.jChain[0].item.id);
+  const j1 = await signAs('jeweller', 'ISSUE', { design: 'Bangle pair, order D-1', category: 'bangle', gold: [{ grossMg: 10_000, fineness: 995, form: 'bar' }], wastageBp: 50, labour: { mode: 'per_gram', ratePaise: 35_000 }, dueDate: addDays(T, -3) });
+  await k(j1);
+  await k(await signAs('jeweller', 'RETURN', { job: j1, final: true, pieces: [{ label: 'bangle pair', grossMg: 10_900, stoneMg: 250, fineness: 916 }], scrap: [{ kind: 'filings', grossMg: 150, fineness: 916, provisional: true }] }));
+  await k(await signAs('jeweller', 'ISSUE', { design: 'Chain, order D-2', category: 'chain', gold: [{ grossMg: 15_500, fineness: 995, form: 'wire' }], wastageBp: 300, labour: { mode: 'per_gram', ratePaise: 25_000 }, dueDate: addDays(T, -1), customerDate: addDays(T, 2) }));
+  pushChat('system', 'SYNTHETIC demo data: all names and weights are invented.');
   await persist();
 }
 
-/** Synthetic demo: invented weights, run through the same signed code paths. Not field data. */
-async function seedDemo() {
-  await openAccount({ shop: 'Demo Jewellers (synthetic)', karigar: 'Demo Karigar', lang: 'hi', vpa: 'karigar@mockupi', basis: 'finished_net', mode: 'fixed' });
-  const k = (id) => signAs('karigar', 'APPROVE', { target: id });
-  await k(S.jChain[0].item.id);
-  const add = (n) => new Date(Date.parse(S.today) + n * 864e5).toISOString().slice(0, 10);
-  const j1 = await signAs('jeweller', 'ISSUE', { design: 'Bangle pair, order D-1', category: 'bangle', gold: [{ grossMg: 10_000, fineness: 995, form: 'bar' }], wastageBp: 50, labour: { mode: 'per_gram', ratePaise: 35_000 }, dueDate: add(-3) });
-  await k(j1);
-  await signAs('jeweller', 'RETURN', { job: j1, final: true, pieces: [{ label: 'bangle pair', grossMg: 10_900, stoneMg: 250, fineness: 916 }], scrap: [{ kind: 'filings', grossMg: 150, fineness: 916, provisional: true }] });
-  await k(S.jChain.at(-1).item.id);
-  const j2 = await signAs('jeweller', 'ISSUE', { design: 'Chain, order D-2', category: 'chain', gold: [{ grossMg: 15_500, fineness: 995, form: 'wire' }], wastageBp: 300, labour: { mode: 'per_gram', ratePaise: 25_000 }, dueDate: add(-1), customerDate: add(2) });
-  await k(j2);
-  pushChat('system', 'SYNTHETIC demo loaded. All weights are invented test values.');
-  await persist();
+// ------------------------------------------------------------------ guided tour
+// Plays one complete job on its own demo account. Each step performs the real action through the same
+// signed code paths and approval gate a person would use; the tour just clicks for you.
+const TOUR = [
+  { title: 'A jeweller opens a shared account', hl: '#card-account',
+    text: 'The jeweller adds a karigar. The account is created with consent text in the karigar\'s language, and nothing can be recorded until the karigar accepts it on his own phone.',
+    run: async () => { if (!S.shop) S.shop = 'Demo Jewellers (synthetic)'; tour.account = await openAccount({ karigar: 'Tour Karigar (demo)', lang: 'hi', vpa: 'karigar@mockupi', basis: 'finished_net', mode: 'fixed' }); } },
+  { title: 'The karigar accepts on his phone', hl: '.phone',
+    text: 'He taps ✔ हाँ (or says "haan"). That is his digital signature. From now on he keeps his own full copy of the ledger.',
+    run: async () => { await karigarDecide(S.jChain[0].item.id, true, 'हाँ ✔'); } },
+  { title: 'The jeweller issues 10 g of gold', hl: '.phone',
+    text: '10.000 g of 995 gold = 9.950 g pure gold, for a bangle pair, wastage 0.5%, due in 2 days. The karigar instantly gets a voice note in Hindi with the key number shown large. Note: the balance has NOT changed yet.',
+    run: async () => { await signAs('jeweller', 'ISSUE', { design: 'Bangle pair, tour order', category: 'bangle', gold: [{ grossMg: 10_000, fineness: 995, form: 'bar' }], wastageBp: 50, labour: { mode: 'per_gram', ratePaise: 35_000 }, dueDate: addDays(S.today, 2), customerDate: addDays(S.today, 3) }); } },
+  { title: 'The karigar confirms by voice', hl: '#card-account',
+    text: 'He says "haan, sahi hai". Only now does the entry count: the jeweller\'s screen shows the karigar holds 9.950 g of pure gold. Both phones show the same number.',
+    run: async () => { await karigarDecide(pendingFor('karigar')[0].id, true, 'haan, sahi hai'); } },
+  { title: 'The agent chases the deadline', hl: '#card-agent',
+    text: 'The order is due in 2 days and the customer\'s wedding is close, so the case agent proposes a reminder. The jeweller approves it, the message goes out, and the karigar replies with a progress update.',
+    run: async () => { await approveAgent('REMIND_DEADLINE'); await karigarSays('do din aur lagenge'); } },
+  { title: 'The bangles come back', hl: '#card-jobs',
+    text: 'The karigar returns 10.900 g of bangles with 0.250 g of stones (22K) plus 0.150 g of filings. The app subtracts the stones, converts everything to pure gold and reconciles to the milligram: 57 mg was lost, but only 49 mg was allowed. The job is flagged "please review", not as an accusation.',
+    run: async () => {
+      const job = L.deriveState(S.jChain).jobs[0].id;
+      await signAs('jeweller', 'RETURN', { job, final: true, pieces: [{ label: 'bangle pair', grossMg: 10_900, stoneMg: 250, fineness: 916 }], scrap: [{ kind: 'filings', grossMg: 150, fineness: 916, provisional: true }] });
+      await karigarDecide(pendingFor('karigar')[0].id, true, 'हाँ ✔');
+    } },
+  { title: 'A fair, evidence-based review', hl: '#card-disputes',
+    text: 'The agent assembles only facts both sides signed into an evidence pack, and the jeweller opens a joint review. They re-weigh together and agree the figures stand; the karigar approves the resolution on his phone. Settlement was blocked until this was resolved.',
+    run: async () => {
+      await approveAgent('REVIEW_WASTAGE');
+      const d = L.deriveState(S.jChain).disputes.find((x) => x.open);
+      await signAs('jeweller', 'DISPUTE_RESOLUTION', { dispute: d.id, outcome: 'agreed_as_recorded', note: 'Re-weighed together; filings were slightly under. Figures stand.' });
+      await karigarDecide(pendingFor('karigar')[0].id, true, 'theek hai');
+    } },
+  { title: 'Settlement, approved by both', hl: '.phone',
+    text: 'The agent drafts the settlement from the ledger: ₹3,727.50 labour, and the 8 mg gold difference carried forward. It cannot be altered or based on stale numbers. The karigar approves it.',
+    run: async () => { await approveAgent('PROPOSE_SETTLEMENT'); await karigarDecide(pendingFor('karigar')[0].id, true, 'हाँ ✔'); } },
+  { title: 'Paid the same day', hl: '#card-account',
+    text: 'The jeweller approves the payment (MOCK UPI: no real money moves) and the karigar confirms he received it. Labour owed is now ₹0, weeks earlier than a month-end settle-up.',
+    run: async () => { await approveAgent('PAY_VIA_UPI_MOCK'); await karigarDecide(pendingFor('karigar')[0].id, true, 'paise mil gaye'); } },
+  { title: 'Proof nobody changed anything', hl: '#card-verify',
+    text: 'Both copies of the ledger are verified: every entry is signed and hash-chained, and the jeweller\'s and karigar\'s copies are identical. Editing any old weight would break the chain on both phones. That\'s the tour! Explore freely, or open the other demo karigars from the list.',
+    run: async () => { await doVerify(); } },
+];
+
+const pendingFor = (who) => L.deriveState(S.kChain).pending.filter((x) => x.waitingFor === who);
+async function approveAgent(kind) {
+  render(); // registers the agent's current proposals with the gate
+  const a = gate.list().find((x) => x.key.startsWith(`${S.current}|`) && x.kind === kind && x.status === 'awaiting_approval');
+  if (!a) throw new Error(`The agent has no ${kind} proposal right now`);
+  await gate.approve(a.id, 'jeweller');
+  if (a.status !== 'done') throw new Error(a.error ?? `${kind} did not complete`);
+}
+async function karigarSays(text) {
+  pushChat('karigar', text);
+  const job = L.deriveState(S.kChain).jobs.find((j) => j.issueStatus === 'approved' && !j.isFinal);
+  await signAs('karigar', 'NOTE', { text, ...(job ? { job: job.id } : {}) });
+}
+
+async function tourStart() {
+  tour = { step: 0, done: -1 };
+  S.phoneTab = 'chat';
+  render();
+}
+async function tourNext() {
+  if (!tour) return;
+  const step = TOUR[tour.step];
+  if (tour.done < tour.step) {
+    if (tour.account && S.current !== tour.account) switchTo(tour.account);
+    await step.run();
+    tour.done = tour.step;
+  } else if (tour.step < TOUR.length - 1) {
+    tour.step += 1;
+  }
+}
+
+function renderTour() {
+  const box = $('#tour');
+  if (!tour) { box.innerHTML = ''; box.hidden = true; return; }
+  box.hidden = false;
+  const step = TOUR[tour.step];
+  const ran = tour.done >= tour.step;
+  const last = tour.step === TOUR.length - 1;
+  box.innerHTML = `<div class="tour-head"><b>Guided tour</b> <span class="hint">step ${tour.step + 1} of ${TOUR.length}</span><span style="flex:1"></span><button class="small ghost" data-act="tour-end">✕ Close</button></div>
+    <div class="tour-bar"><span style="width:${((tour.step + (ran ? 1 : 0)) / TOUR.length) * 100}%"></span></div>
+    <h3>${esc(step.title)}</h3><p>${esc(step.text)}</p>
+    <div class="row">${ran
+      ? (last ? '<button data-act="tour-end">Finish</button>' : '<button data-act="tour-next">Next step →</button>')
+      : '<button data-act="tour-next">▶ Do this step</button>'}</div>`;
+  if (ran && step.hl) {
+    const el = document.querySelector(step.hl);
+    if (el) { el.classList.add('tour-hl'); if (!el.classList.contains('phone')) el.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+  }
 }
 
 function download(name, data) {

@@ -1,11 +1,11 @@
-// MOCK speech. There is NO speech recognition and NO text-to-speech model here.
+// MOCK speech INPUT. There is NO speech recognition model here.
+// (Speech OUTPUT is real: the app reads messages aloud with the browser's own Web Speech API voices.)
 //  - "ASR": the user types (or the demo injects) what the karigar "said". A keyword matcher maps it to an intent.
-//  - "TTS": the message is shown as text with a speaker label.
 // Planned replacement: an Indic ASR/TTS model (Bhashini or AI4Bharat), evaluated on real recordings.
 // Every Hindi/Bengali keyword below needs a native-speaker check before any field use.
 
 export const IS_MOCK = true;
-export const LABEL = 'MOCK SPEECH: typed text stands in for voice, keyword matcher, no ASR/TTS';
+export const LABEL = 'MOCK SPEECH INPUT: typed text stands in for voice, keyword matcher, no ASR';
 
 const YES = ['haan', 'ha', 'haa', 'hanji', 'ji haan', 'theek hai', 'thik hai', 'sahi hai', 'yes', 'ok', 'okay', 'हाँ', 'हां', 'जी हाँ', 'ठीक है', 'सही है', 'হ্যাঁ', 'ঠিক আছে'];
 const NO = ['nahi', 'nahin', 'na', 'galat', 'no', 'wrong', 'नहीं', 'गलत', 'না', 'ভুল'];

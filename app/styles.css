@@ -85,3 +85,48 @@ dialog::backdrop { background: rgba(0,0,0,.35); }
 dialog h3 { margin: 0 0 8px; }
 dialog ul { padding-left: 18px; font-size: 14px; }
 table td:first-child { min-width: 170px; }
+
+/* ---- multi-karigar dashboard ---- */
+.totals { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px; margin-bottom: 10px; }
+.totals > div { background: var(--gold-soft); border-radius: 8px; padding: 8px 10px; }
+.totals .k { font-size: 12px; color: var(--muted); }
+.totals .v { font-size: 18px; font-weight: 700; font-variant-numeric: tabular-nums; }
+.totals .v.warnv { color: var(--bad); }
+table.karigars tbody tr { cursor: pointer; }
+table.karigars tbody tr:hover { background: #fbf6ea; }
+table.karigars tbody tr.on { background: var(--gold-soft); }
+table.karigars td .tag { margin: 1px 0; }
+.tag:not([class*=" "]) { background: #eee; color: #444; }
+section.card.hero { border-color: var(--gold); }
+button.big { font-size: 16px; padding: 10px 16px; }
+
+/* ---- faster entry ---- */
+.chips { display: flex; gap: 4px; flex-wrap: wrap; margin-top: 4px; }
+.chip { font-size: 12px; padding: 3px 8px; border-radius: 12px; background: #fff; color: var(--gold); border: 1px solid #d9c89c; }
+.chip.on { background: var(--gold); color: #fff; }
+input.weight { font-size: 18px; font-variant-numeric: tabular-nums; letter-spacing: .02em; }
+.preview { grid-column: 1 / -1; background: #f8f5ee; border-radius: 6px; padding: 8px 10px; font-size: 14px; font-variant-numeric: tabular-nums; }
+.preview .badv { color: var(--bad); }
+
+/* ---- karigar phone ---- */
+.bubble .who { display: flex; align-items: center; gap: 6px; }
+button.speak { margin-left: auto; background: transparent; border: 0; padding: 0 2px; font-size: 16px; color: inherit; cursor: pointer; }
+.bigfig { font-size: 24px; font-weight: 800; font-variant-numeric: tabular-nums; margin: 2px 0 6px; }
+.bigfig small { font-size: 14px; font-weight: 600; color: var(--muted); }
+.bubble.card-ask { border: 2px solid var(--gold); }
+.acts.big button { font-size: 18px; padding: 12px 8px; border-radius: 10px; }
+.acts.big .yes { background: var(--ok); border-color: var(--ok); }
+.acts.big .no { background: #fff; color: var(--bad); border-color: var(--bad); }
+.phone .tabs .count { background: #fff; color: var(--wa); border-radius: 10px; padding: 0 6px; font-size: 12px; font-weight: 700; }
+
+/* ---- guided tour ---- */
+#tour { position: fixed; left: 16px; bottom: 16px; width: min(420px, calc(100vw - 32px)); background: #fff; border: 2px solid var(--gold); border-radius: 12px; padding: 12px 14px; box-shadow: 0 8px 28px rgba(0,0,0,.18); z-index: 15; }
+#tour h3 { margin: 8px 0 4px; font-size: 16px; }
+#tour p { margin: 0 0 10px; font-size: 14px; line-height: 1.45; }
+.tour-head { display: flex; align-items: center; gap: 8px; }
+.tour-bar { height: 4px; background: var(--gold-soft); border-radius: 2px; margin-top: 8px; overflow: hidden; }
+.tour-bar span { display: block; height: 100%; background: var(--gold); transition: width .3s; }
+.tour-hl { outline: 3px solid var(--gold); outline-offset: 3px; transition: outline-color .3s; }
+.topbar > button { margin-left: auto; }
+form[data-form="issue"], form[data-form="return"] { align-items: start; }
+form[data-form="issue"] > button, form[data-form="return"] > button { align-self: end; }

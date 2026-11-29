@@ -1,10 +1,10 @@
 // Service worker: caches the app shell and ledger code so the app opens and works with no network.
 // Ledger data lives in IndexedDB, not in this cache.
-const CACHE = 'sona-khata-v3';
+const CACHE = 'sona-khata-v4';
 const SHELL = [
   './', './index.html', './styles.css', './app.js', './store.js', './manifest.webmanifest', './icon.svg',
   '../src/core/units.js', '../src/core/crypto.js', '../src/core/reconcile.js', '../src/core/ledger.js',
-  '../src/core/gate.js', '../src/core/agent.js',
+  '../src/core/gate.js', '../src/core/agent.js', '../src/core/portfolio.js',
   '../src/mocks/upi.js', '../src/mocks/huid.js', '../src/mocks/speech.js', '../src/mocks/whatsapp.js',
 ];
 self.addEventListener('install', (e) => e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting())));
