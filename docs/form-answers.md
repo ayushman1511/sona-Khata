@@ -65,7 +65,8 @@ docs/Sona-Khata-pitch.pdf (PDF is safest; it looks the same everywhere). Fill in
 https://github.com/ayushman1511/sona-khata
 
 ## Deployed Application Link (optional)
-Fill in after deployment, e.g. https://ayushman1511.github.io/sona-khata/
+https://sona-khata.vercel.app
+(Opens the jeweller app. Click "Load synthetic demo" to see a full worked example.)
 
 ## Demo Video Link (optional; must be a public YouTube URL)
 Leave empty unless you upload a video. Do NOT put the GitHub link here.
