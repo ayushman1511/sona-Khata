@@ -285,6 +285,37 @@ function balanceText(goldUg, cashPaise, viewer) {
   return { g, c };
 }
 
+// One row per finished piece / scrap lot in a return. Names repeat across rows; rows are read by position.
+const PIECE_ROW = `<div class="lot" data-lot="piece">
+  <label>Piece label<input name="plabel" placeholder="bangle pair" /></label>
+  <label>Gross (g)<input name="pgross" class="weight" inputmode="decimal" autocomplete="off" placeholder="10.900" /></label>
+  <label>Stones / enamel (g)<input name="pstone" class="weight" inputmode="decimal" value="0" /></label>
+  <label>Purity (‰)<input name="pfine" inputmode="numeric" value="916" /></label>
+  <label>HUID <span class="tag mock">MOCK check</span><input name="huid" placeholder="optional, 6 chars" /></label>
+  <button type="button" class="small ghost del" data-act="del-lot" title="Remove this piece">✕</button></div>`;
+const SCRAP_ROW = `<div class="lot" data-lot="scrap">
+  <label>Scrap kind<select name="skind"><option value="filings">filings (lalli/bhuka)</option><option value="dust">dust</option><option value="unused">unused gold</option><option value="other">other</option></select></label>
+  <label>Gross (g)<input name="sgross" class="weight" inputmode="decimal" autocomplete="off" placeholder="0.150" /></label>
+  <label>Purity (‰)<input name="sfine" inputmode="numeric" value="916" /></label>
+  <label class="inline"><input type="checkbox" name="sprov" checked /> purity is an estimate (refiner will confirm)</label>
+  <button type="button" class="small ghost del" data-act="del-lot" title="Remove this scrap lot">✕</button></div>`;
+
+/** Read the return form's piece and scrap rows. Rows with no weight are skipped. Throws on bad input. */
+function readReturnRows(form) {
+  const v = (row, n) => row.querySelector(`[name="${n}"]`);
+  const pieces = [...form.querySelectorAll('[data-lot="piece"]')].filter((r) => v(r, 'pgross').value.trim()).map((r, i) => ({
+    label: v(r, 'plabel').value.trim() || `piece ${i + 1}`,
+    grossMg: parseG(v(r, 'pgross').value, `Piece ${i + 1} gross`), stoneMg: parseG(v(r, 'pstone').value || '0', `Piece ${i + 1} stones`),
+    fineness: parseInt10(v(r, 'pfine').value, `Piece ${i + 1} purity`, 1, 1000), huidInput: v(r, 'huid').value.trim(),
+  }));
+  pieces.forEach((q, i) => { if (q.stoneMg > q.grossMg) throw new Error(`Piece ${i + 1}: stones weigh more than the piece`); });
+  const scrap = [...form.querySelectorAll('[data-lot="scrap"]')].filter((r) => v(r, 'sgross').value.trim()).map((r, i) => ({
+    kind: v(r, 'skind').value, grossMg: parseG(v(r, 'sgross').value, `Scrap lot ${i + 1} gross`),
+    fineness: parseInt10(v(r, 'sfine').value, `Scrap lot ${i + 1} purity`, 1, 1000), provisional: v(r, 'sprov').checked,
+  }));
+  return { pieces, scrap };
+}
+
 function renderJeweller(s, live) {
   const p = s.parties;
   const b = balanceText(s.goldBalanceUg, s.cashBalancePaise, 'jeweller');
@@ -433,19 +464,14 @@ function renderForms(s, openJobs) {
   <section class="card" id="card-return"><h2>Record a return <span class="tag gm">GOLD</span></h2>
     ${openJobs.length ? `<form class="grid" data-form="return">
       <label>Job<select name="job">${openJobs.map((j) => `<option value="${j.id}">${esc(j.design)} (due ${esc(j.dueDate)})</option>`).join('')}</select></label>
-      <label>Piece label<input name="plabel" placeholder="bangle pair" /></label>
-      <label>Piece gross (g)<input name="pgross" class="weight" inputmode="decimal" autocomplete="off" placeholder="10.900" /></label>
-      <label>Stones / enamel (g)<input name="pstone" class="weight" inputmode="decimal" value="0" /></label>
-      <label>Piece purity (‰)<input name="pfine" inputmode="numeric" value="916" /></label>
-      <label>HUID <span class="tag mock">MOCK check</span><input name="huid" placeholder="optional, 6 chars" /></label>
-      <label>Scrap kind<select name="skind"><option value="filings">filings (lalli/bhuka)</option><option value="dust">dust</option><option value="unused">unused gold</option><option value="other">other</option></select></label>
-      <label>Scrap gross (g)<input name="sgross" class="weight" inputmode="decimal" autocomplete="off" placeholder="0.150" /></label>
-      <label>Scrap purity (‰)<input name="sfine" inputmode="numeric" value="916" /></label>
-      <label class="inline"><input type="checkbox" name="sprov" checked /> scrap purity is an estimate (refiner will confirm)</label>
+      <div class="lots" data-lots="piece"><div class="lots-head">Finished pieces</div>${PIECE_ROW}
+        <button type="button" class="small ghost" data-act="add-lot" data-id="piece">+ Add piece</button></div>
+      <div class="lots" data-lots="scrap"><div class="lots-head">Scrap lots</div>${SCRAP_ROW}
+        <button type="button" class="small ghost" data-act="add-lot" data-id="scrap">+ Add scrap lot</button></div>
       <label class="inline"><input type="checkbox" name="final" checked /> this closes the job</label>
       <div class="preview" id="return-preview">Type the weights to see what comes back in pure gold.</div>
       <button>Review &amp; sign…</button>
-    </form><p class="hint">One piece row and one scrap lot per return in this prototype. Record several returns for more pieces.</p>` : '<p class="hint">No open jobs (an issue counts once the karigar approves it).</p>'}
+    </form><p class="hint">Add a row for each piece and each scrap lot that comes back in this handover. Leave a row's weight empty to skip it. For a partial delivery, untick "this closes the job".</p>` : '<p class="hint">No open jobs (an issue counts once the karigar approves it).</p>'}
   </section>
 
   <section class="card"><details><summary>Opening balance from an old bahi-khata page <span class="tag gm">GOLD / MONEY</span></summary>
@@ -474,13 +500,14 @@ function updatePreviews() {
   const ret = $('[data-form="return"]');
   if (ret) {
     const out = $('#return-preview');
-    const pg = tryG(ret.pgross.value), ps = tryG(ret.pstone.value || '0'), sg = tryG(ret.sgross.value);
-    const pf = Number(ret.pfine.value), sf = Number(ret.sfine.value);
-    if ([pg, ps, sg].includes(undefined)) { out.innerHTML = '<span class="badv">Weights must be grams with up to 3 decimals</span>'; return; }
-    if (pg !== null && ps > pg) { out.innerHTML = '<span class="badv">Stones weigh more than the piece</span>'; return; }
-    const pieceUg = pg !== null ? (pg - (ps ?? 0)) * pf : 0, scrapUg = sg !== null ? sg * sf : 0;
-    out.innerHTML = pg === null && sg === null ? 'Type the weights to see what comes back in pure gold.'
-      : `Piece ${U.formatFineUg(pieceUg)} + scrap ${U.formatFineUg(scrapUg)} = <b>${U.formatFineUg(pieceUg + scrapUg)} pure gold back</b>`;
+    let rows;
+    try { rows = readReturnRows(ret); } catch (err) { out.innerHTML = `<span class="badv">${esc(err.message)}</span>`; return; }
+    const { pieces, scrap } = rows;
+    const pieceUg = pieces.reduce((t, q) => t + (q.grossMg - q.stoneMg) * q.fineness, 0);
+    const scrapUg = scrap.reduce((t, q) => t + q.grossMg * q.fineness, 0);
+    const n = (k, w) => `${k} ${w}${k === 1 ? '' : 's'}`;
+    out.innerHTML = !pieces.length && !scrap.length ? 'Type the weights to see what comes back in pure gold.'
+      : `${n(pieces.length, 'piece')} ${U.formatFineUg(pieceUg)} + ${n(scrap.length, 'scrap lot')} ${U.formatFineUg(scrapUg)} = <b>${U.formatFineUg(pieceUg + scrapUg)} pure gold back</b>`;
   }
 }
 
@@ -628,6 +655,20 @@ async function onClick(e) {
       updatePreviews();
     },
     speak: () => speak(el.dataset.text, S.lang),
+    'add-lot': () => {
+      const box = el.closest('.lots');
+      const tpl = document.createElement('div');
+      tpl.innerHTML = id === 'piece' ? PIECE_ROW : SCRAP_ROW;
+      const row = box.insertBefore(tpl.firstElementChild, el);
+      row.querySelector('input.weight').focus();
+      updatePreviews();
+    },
+    'del-lot': () => {
+      const box = el.closest('.lots');
+      if (box.querySelectorAll('.lot').length > 1) el.closest('.lot').remove();
+      else el.closest('.lot').querySelectorAll('input.weight').forEach((x) => { x.value = x.name === 'pstone' ? '0' : ''; });
+      updatePreviews();
+    },
     reset: () => guarded(async () => { if (await dialog({ title: 'Reset everything?', lines: ['Deletes every karigar account, both ledger copies and all keys from this browser.'], ok: 'Delete everything', danger: true })) { await clearAll(); location.reload(); } }),
     tab: () => { S.phoneTab = id; render(); },
     'clear-conflicts': () => { S.conflicts = []; persist(); render(); },
@@ -735,13 +776,15 @@ async function onSubmit(e) {
       return;
     }
     if (kind === 'return') {
-      const pieces = f.pgross ? [{ label: f.plabel || 'piece', grossMg: parseG(f.pgross, 'Piece gross'), stoneMg: parseG(f.pstone || '0', 'Stones'), fineness: parseInt10(f.pfine, 'Piece purity', 1, 1000) }] : [];
-      if (pieces[0] && f.huid) {
-        const h = await mockHuidLookup(f.huid);
-        if (!h.ok) throw new Error(`HUID: ${h.message}`);
-        pieces[0].huid = h.huid; toast(`${HUID_LABEL}: ${h.message}`);
+      const { pieces, scrap } = readReturnRows(form);
+      if (!pieces.length && !scrap.length) throw new Error('Enter the weight of at least one piece or scrap lot.');
+      for (const [i, q] of pieces.entries()) {
+        const input = q.huidInput; delete q.huidInput;
+        if (!input) continue;
+        const h = await mockHuidLookup(input);
+        if (!h.ok) throw new Error(`Piece ${i + 1} HUID: ${h.message}`);
+        q.huid = h.huid; toast(`${HUID_LABEL}: ${h.message}`);
       }
-      const scrap = f.sgross ? [{ kind: f.skind, grossMg: parseG(f.sgross, 'Scrap gross'), fineness: parseInt10(f.sfine, 'Scrap purity', 1, 1000), provisional: !!f.sprov }] : [];
       const payload = { job: f.job, pieces, scrap, final: !!f.final };
       const ok = await confirmSign('jeweller', 'Record return?', [
         ...pieces.map((q) => `${esc(q.label)}: ${U.formatMg(q.grossMg)} − stones ${U.formatMg(q.stoneMg)} = ${U.formatMg(q.grossMg - q.stoneMg)} × ${q.fineness}‰ = <b>${U.formatFineUg((q.grossMg - q.stoneMg) * q.fineness)} fine</b>${q.huid ? ` · HUID ${esc(q.huid)} <span class="tag mock">MOCK</span>` : ''}`),

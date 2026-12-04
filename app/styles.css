@@ -130,3 +130,10 @@ button.speak { margin-left: auto; background: transparent; border: 0; padding: 0
 .topbar > button { margin-left: auto; }
 form[data-form="issue"], form[data-form="return"] { align-items: start; }
 form[data-form="issue"] > button, form[data-form="return"] > button { align-self: end; }
+
+/* return form: one row per piece / scrap lot */
+.lots { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 6px; border: 1px solid #eadfc4; border-radius: 6px; padding: 8px 10px; }
+.lots-head { font-size: 12px; font-weight: 700; color: var(--gold); text-transform: uppercase; letter-spacing: .04em; }
+.lot { display: grid; grid-template-columns: repeat(auto-fit, minmax(120px, 1fr)); gap: 6px 8px; align-items: end; padding-bottom: 6px; border-bottom: 1px dashed #eadfc4; }
+.lots > button { align-self: flex-start; }
+.lot .del { align-self: end; justify-self: start; margin-bottom: 4px; }

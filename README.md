@@ -29,7 +29,7 @@ Sona Khata replaces two private notebooks with **one ledger that both parties si
 | **Offline-first** | Both sides keep working without a network; copies merge safely on reconnect, and any conflict is surfaced for a person to resolve. |
 | **Voice-first, vernacular** | The karigar confirms with "haan" / "nahi" on WhatsApp in his own language. Each request shows the one number he must check in large type, and it can be read aloud in Hindi by the phone's own voice. |
 | **Many karigars, one view** | A shop dashboard shows the gold each karigar holds, labour owed and open jobs. Karigars are sorted by what needs attention first: overdue work, close wedding dates, disputes and unconfirmed entries. |
-| **Fast, safe entry** | Purity and due-date shortcuts, a live pure-gold preview as you type, and each karigar's usual purity, wastage and rate remembered. |
+| **Fast, safe entry** | Purity and due-date shortcuts, a live pure-gold preview as you type, and each karigar's usual purity, wastage and rate remembered. One return can record any number of pieces and scrap lots, and a partial delivery keeps the job open. |
 
 ### The job-work cycle
 
