@@ -67,15 +67,16 @@ export function reconcileJob(issue, returns, terms, refiner = new Map()) {
   const issuedFineUg = sumFine(issue.gold);
   const issuedGrossMg = issue.gold.reduce((s, g) => s + g.grossMg, 0);
 
-  let piecesFineUg = 0, scrapFine = 0, piecesNetMg = 0, piecesCount = 0, labour = 0, provisionalLots = 0;
+  let piecesFineUg = 0, scrapFine = 0, piecesNetMg = 0, piecesCount = 0, labour = 0, provisionalLots = 0, provisionalFineUg = 0;
   const isFinal = returns.some((r) => r.final);
 
   returns.forEach((r, ri) => {
     for (const p of r.pieces) { piecesFineUg += pieceFineUg(p); piecesNetMg += pieceNetMg(p); piecesCount++; }
     r.scrap.forEach((s, si) => {
       const key = `${ri}:${si}`;
-      scrapFine += scrapFineUg(s, refiner.get(key));
-      if (s.provisional && !refiner.has(key)) provisionalLots++;
+      const f = scrapFineUg(s, refiner.get(key));
+      scrapFine += f;
+      if (s.provisional && !refiner.has(key)) { provisionalLots++; provisionalFineUg += f; }
     });
     labour += labourPaise(issue.labour, r.pieces);
   });
@@ -99,6 +100,7 @@ export function reconcileJob(issue, returns, terms, refiner = new Map()) {
     // excess wastage only means something once the job is closed
     excessUg: isFinal ? Math.max(0, lossUg - rawAllowance) : 0,
     balanceUg, labourPaise: labour, isFinal, provisionalLots,
+    provisionalFineUg, // fine gold in this job's balance that rests on an estimated scrap purity
   };
 }
 

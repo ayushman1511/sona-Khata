@@ -49,10 +49,12 @@ export function planActions(state, { today } = {}) {
   // Worth settling only if money is owed, or every job is closed and a gold balance remains.
   // Gold sitting in open jobs is work in progress, not something to settle.
   const openJobs = state.jobs.some((j) => j.issueStatus === 'approved' && !j.isFinal);
-  const worthSettling = state.cashBalancePaise !== 0 || (!openJobs && state.goldBalanceUg !== 0);
+  // A gold-only settlement waits for the refiner while scrap purity is an estimate; labour owed does not wait.
+  const estimated = state.provisionalLots > 0;
+  const worthSettling = state.cashBalancePaise !== 0 || (!openJobs && !estimated && state.goldBalanceUg !== 0);
   if (!blocked && worthSettling && (!latest || hasNewWork(state, latest)))
     out.push({ kind: 'PROPOSE_SETTLEMENT', key: `settle:${figs.covers.join(',')}`, requires: ['jeweller'], goldOrMoney: true,
-      summary: `Draft a settlement: labour owed ${formatPaise(figs.cashBalancePaise)}, gold balance ${formatFineUg(figs.goldBalanceUg)} fine (carried forward). It goes to ${state.parties.karigar.name} for approval.`,
+      summary: `Draft a settlement: labour owed ${formatPaise(figs.cashBalancePaise)}, gold balance ${formatFineUg(figs.goldBalanceUg)} fine (carried forward${estimated ? `; PROVISIONAL: ${formatFineUg(figs.estimatedScrapFineUg)} of it rests on estimated scrap purity until the refiner reports` : ''}). It goes to ${state.parties.karigar.name} for approval.`,
       data: { figures: figs } });
 
   // 6. Payment: an approved settlement still has money owed. Pay via mock UPI, after jeweller approval.

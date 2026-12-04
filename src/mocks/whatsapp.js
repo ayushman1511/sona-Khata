@@ -14,7 +14,7 @@ const T = {
   hi: {
     ISSUE: (p, x) => `${x.jeweller} से सोना मिला: ${p.gold.map((g) => `${formatMg(g.grossMg)} (${g.fineness})`).join(' + ')} = ${x.fine} शुद्ध। काम: ${p.design}। छीजत: ${formatBp(p.wastageBp)}। तारीख: ${p.dueDate}। सही है तो "हाँ" बोलिए, गलत है तो "नहीं"।`,
     RETURN: (p, x) => `आपने वापस दिया: ${p.pieces.length} पीस, ${p.scrap.length} भुका/स्क्रैप। ${x.fine} शुद्ध दर्ज हुआ। सही है तो "हाँ" बोलिए।`,
-    SETTLEMENT: (p) => `हिसाब: मजदूरी ${formatPaise(p.cashBalancePaise)}, सोना बाकी ${formatFineUg(p.goldBalanceUg)} शुद्ध। सही है तो "हाँ" बोलिए।`,
+    SETTLEMENT: (p) => `हिसाब: मजदूरी ${formatPaise(p.cashBalancePaise)}, सोना बाकी ${formatFineUg(p.goldBalanceUg)} शुद्ध${p.estimatedScrapFineUg ? ` (इसमें ${formatFineUg(p.estimatedScrapFineUg)} अंदाज़े पर है, रिफ़ाइनर के बाद पक्का होगा)` : ''}। सही है तो "हाँ" बोलिए।`,
     PAYMENT: (p) => `${formatPaise(p.amountPaise)} भेजे गए (${p.method === 'UPI_MOCK' ? 'नकली UPI, डेमो' : 'नकद'})। पैसे मिल गए तो "हाँ" बोलिए।`,
     OPENING_BALANCE: (p) => `पुराना हिसाब: सोना ${formatFineUg(p.goldUg)} शुद्ध, पैसे ${formatPaise(p.cashPaise)}। सही है तो "हाँ" बोलिए।`,
     REFINER_RESULT: (p) => `रिफाइनर से ${formatFineUg(p.recoveredFineUg)} शुद्ध सोना निकला। सही है तो "हाँ" बोलिए।`,
@@ -27,7 +27,7 @@ const T = {
   en: {
     ISSUE: (p, x) => `Gold received from ${x.jeweller}: ${p.gold.map((g) => `${formatMg(g.grossMg)} (${g.fineness})`).join(' + ')} = ${x.fine} fine. Work: ${p.design}. Wastage: ${formatBp(p.wastageBp)}. Due: ${p.dueDate}. Say "yes" if correct, "no" if not.`,
     RETURN: (p, x) => `You returned ${p.pieces.length} piece(s) and ${p.scrap.length} scrap lot(s), recorded as ${x.fine} fine. Say "yes" if correct.`,
-    SETTLEMENT: (p) => `Settlement: labour ${formatPaise(p.cashBalancePaise)}, gold balance ${formatFineUg(p.goldBalanceUg)} fine. Say "yes" if correct.`,
+    SETTLEMENT: (p) => `Settlement: labour ${formatPaise(p.cashBalancePaise)}, gold balance ${formatFineUg(p.goldBalanceUg)} fine${p.estimatedScrapFineUg ? ` (${formatFineUg(p.estimatedScrapFineUg)} of it is an estimate until the refiner reports)` : ''}. Say "yes" if correct.`,
     PAYMENT: (p) => `${formatPaise(p.amountPaise)} sent (${p.method === 'UPI_MOCK' ? 'MOCK UPI, demo only' : 'cash'}). Say "yes" once you have received it.`,
     OPENING_BALANCE: (p) => `Opening balance: gold ${formatFineUg(p.goldUg)} fine, cash ${formatPaise(p.cashPaise)}. Say "yes" if correct.`,
     REFINER_RESULT: (p) => `The refiner recovered ${formatFineUg(p.recoveredFineUg)} fine. Say "yes" if correct.`,

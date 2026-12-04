@@ -135,6 +135,24 @@ test('agent: no settlement proposal when nothing is owed and the gold is only in
   assert.ok(!acts.some((a) => a.kind === 'PROPOSE_SETTLEMENT'));
 });
 
+test('agent: labour is settled on estimated scrap only with the estimate stated; gold-only waits for the refiner', async () => {
+  const L = await setup();
+  const job = await L.both('jeweller', 'ISSUE', ISSUE_10G);
+  await L.both('jeweller', 'RETURN', RETURN_FULL(job));
+  const settle = planActions(deriveState(L.chain), {}).find((a) => a.kind === 'PROPOSE_SETTLEMENT');
+  assert.match(settle.summary, /PROVISIONAL: 0\.137 g/);
+  assert.equal(settle.data.figures.estimatedScrapFineUg, 137_400);
+  // labour settled and paid: only gold remains, resting partly on the estimate, so no new settlement is proposed
+  const st = await L.both('jeweller', 'SETTLEMENT', settle.data.figures);
+  await L.both('jeweller', 'PAYMENT', { settlement: st, amountPaise: 372_750, method: 'CASH', reference: 'cash' });
+  const after = deriveState(L.chain);
+  assert.equal(after.cashBalancePaise, 0);
+  assert.notEqual(after.goldBalanceUg, 0);
+  const acts = planActions(after, {});
+  assert.ok(!acts.some((a) => a.kind === 'PROPOSE_SETTLEMENT'));
+  assert.ok(acts.some((a) => a.kind === 'REFINER_FOLLOWUP'));
+});
+
 test('agent: a resolved wastage review is not proposed again', async () => {
   const L = await setup();
   const job = await L.both('jeweller', 'ISSUE', { ...ISSUE_10G, wastageBp: 50 });

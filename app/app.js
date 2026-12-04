@@ -206,7 +206,7 @@ function renderWelcome() {
   return `<div>
   <section class="card hero">
     <h2 style="font-size:22px">Sona Khata <span class="sub">one gold ledger that the jeweller and the karigar both sign</span></h2>
-    <p>New here? The guided tour plays one complete job in 9 short steps: issue gold → karigar confirms by voice → reminder → return → wastage review → settlement → payment. You'll see both phones update as it goes.</p>
+    <p>New here? The guided tour plays one complete job in 10 short steps: issue gold → karigar confirms by voice → reminder → return → wastage review → settlement → payment. You'll see both phones update as it goes.</p>
     <div class="row"><button class="big" data-act="tour-start">▶ Start the guided tour (2 min)</button>
       <button class="ghost" data-act="seed">Load a demo shop with 3 karigars</button></div>
     <p class="hint">All weights, names and amounts in the demos are <b>synthetic</b>.</p>
@@ -304,7 +304,8 @@ function renderJeweller(s, live) {
   <section class="card" id="card-account">
     <h2>${esc(p.jeweller.name)} ↔ ${esc(p.karigar.name)} <span class="sub">shared ledger</span></h2>
     <div class="balances">
-      <div class="bal"><div class="k">Fine gold balance</div><div class="v">${fine(Math.abs(s.goldBalanceUg))}</div><div class="x">${esc(b.g)}</div></div>
+      <div class="bal"><div class="k">Fine gold balance</div><div class="v">${fine(Math.abs(s.goldBalanceUg))}</div><div class="x">${esc(b.g)}</div>
+        ${s.provisionalFineUg ? `<div class="x"><span class="tag pend">PROVISIONAL</span> ${fine(s.provisionalFineUg)} rests on estimated scrap purity until the refiner reports</div>` : ''}</div>
       <div class="bal"><div class="k">Cash (labour) balance</div><div class="v">${U.formatPaise(Math.abs(s.cashBalancePaise))}</div><div class="x">${esc(b.c)}</div></div>
       <div class="bal" id="card-verify"><div class="k">Ledger</div><div class="v mono" style="font-size:15px">${s.order.length} entries</div>
         <div class="x">head <span class="mono">${short(S.jChain.at(-1)?.hash)}</span> · ${v ? (v.ok ? '<span class="tag ok">verified</span>' : '<span class="tag bad">FAILED</span>') : 'not checked'}
@@ -390,7 +391,7 @@ function describe(type, p, s) {
     case 'OPEN_ACCOUNT': return 'open shared account + consent';
     case 'ISSUE': return `${esc(p.design)}: ${p.gold.map((g) => `${U.formatMg(g.grossMg)} @ ${g.fineness}‰`).join(' + ')} = ${U.formatFineUg(fineOfIssue(p))} fine, wastage ${U.formatBp(p.wastageBp)}, due ${esc(p.dueDate)}`;
     case 'RETURN': return `${job(p.job)}: ${p.pieces.length} piece(s), ${p.scrap.length} scrap lot(s)${p.final ? ', final' : ''}`;
-    case 'SETTLEMENT': return `labour ${U.formatPaise(p.cashBalancePaise)}, gold ${U.formatFineUg(p.goldBalanceUg)} fine (${p.goldAction.replace(/_/g, ' ')}), payable ${U.formatPaise(p.payablePaise)}`;
+    case 'SETTLEMENT': return `labour ${U.formatPaise(p.cashBalancePaise)}, gold ${U.formatFineUg(p.goldBalanceUg)} fine (${p.goldAction.replace(/_/g, ' ')}), payable ${U.formatPaise(p.payablePaise)}${p.estimatedScrapFineUg ? `; PROVISIONAL: ${U.formatFineUg(p.estimatedScrapFineUg)} of the gold rests on estimated scrap purity` : ''}`;
     case 'PAYMENT': return `${U.formatPaise(p.amountPaise)} via ${esc(p.method)} <span class="mono">${esc(p.reference)}</span>`;
     case 'OPENING_BALANCE': return `gold ${U.formatFineUg(p.goldUg)} fine, cash ${U.formatPaise(p.cashPaise)} (from ${esc(p.source)})`;
     case 'REFINER_RESULT': return `${job(p.job)}: refiner recovered ${U.formatFineUg(p.recoveredFineUg)} fine`;
@@ -512,7 +513,8 @@ function renderPhone(ks) {
     <div class="body">
     ${tab === 'chat' ? `${chat}${cards}${!S.online ? `<div class="bubble sys">${hi ? 'नेटवर्क नहीं है। आपके जवाब फ़ोन में सेव हैं, नेटवर्क आते ही भेज दिए जाएँगे।' : 'No network. Your replies are saved on this phone and sent when the network returns.'}</div>` : ''}`
     : `<div class="bubble sys">${hi ? 'यह आपका <b>पूरा खाता</b> है। आपका फ़ोन अपनी कॉपी रखता है और हर दस्तख़त खुद जाँचता है।' : 'This is your <b>full account</b>. Your phone keeps its own copy and checks every signature itself.'}</div>
-      <div class="bubble"><div class="who">${hi ? 'सोना (शुद्ध)' : 'Gold (fine)'}</div><div class="bigfig">${fine(Math.abs(ks.goldBalanceUg ?? 0))}</div>${esc(b.g)}</div>
+      <div class="bubble"><div class="who">${hi ? 'सोना (शुद्ध)' : 'Gold (fine)'}</div><div class="bigfig">${fine(Math.abs(ks.goldBalanceUg ?? 0))}</div>${esc(b.g)}
+        ${ks.provisionalFineUg ? `<span class="flag">⚑ ${hi ? `${fine(ks.provisionalFineUg)} अंदाज़े पर, रिफ़ाइनर के बाद पक्का होगा` : `${fine(ks.provisionalFineUg)} is an estimate until the refiner reports`}</span>` : ''}</div>
       <div class="bubble"><div class="who">${hi ? 'पैसे' : 'Money'}</div><div class="bigfig">${U.formatPaise(Math.abs(ks.cashBalancePaise ?? 0))}</div>${esc(b.c)}</div>
       ${(ks.jobs ?? []).filter((j) => j.issuedFineUg !== undefined).map((j) => `<div class="bubble"><div class="who">${esc(j.design)} · ${hi ? 'तारीख' : 'due'} ${esc(j.dueDate)}</div>
         ${hi ? 'मिला' : 'Issued'} ${fine(j.issuedFineUg)} · ${hi ? 'लौटाया' : 'returned'} ${fine(j.returnedFineUg)}<br>${j.isFinal
@@ -520,7 +522,7 @@ function renderPhone(ks) {
           : `${hi ? 'काम चालू: आपके पास' : 'In progress: with you'} ${fine(j.issuedFineUg - j.returnedFineUg)}`}<br>${hi ? 'मजदूरी' : 'Labour'} ${U.formatPaise(j.labourPaise)}
         ${(j.flags || []).map((f) => `<span class="flag">⚑ ${esc(f.text)}</span>`).join('')}
         <div class="acts"><button class="small ghost" data-act="k-dispute" data-id="${j.id}">${hi ? 'मैं सहमत नहीं…' : 'I disagree…'}</button></div></div>`).join('')}
-      ${(ks.settlements ?? []).map((st) => `<div class="bubble"><div class="who">${hi ? 'हिसाब' : 'Settlement'}</div>${hi ? 'देय' : 'Payable'} ${U.formatPaise(st.payablePaise)} · ${hi ? 'मिला' : 'paid'} ${U.formatPaise(st.paidPaise)}</div>`).join('')}
+      ${(ks.settlements ?? []).map((st) => `<div class="bubble"><div class="who">${hi ? 'हिसाब' : 'Settlement'}</div>${hi ? 'देय' : 'Payable'} ${U.formatPaise(st.payablePaise)} · ${hi ? 'मिला' : 'paid'} ${U.formatPaise(st.paidPaise)}${st.estimatedScrapFineUg ? `<br>${hi ? 'सोना अंदाज़े पर' : 'gold on estimate'}: ${fine(st.estimatedScrapFineUg)}` : ''}</div>`).join('')}
       <div class="bubble"><button class="small ghost" data-act="export-k">${hi ? 'मेरा खाता डाउनलोड करें (JSON)' : 'Download my account (JSON)'}</button></div>`}
     </div>
     <form class="compose" data-form="voice">
@@ -865,7 +867,7 @@ const TOUR = [
       await karigarDecide(pendingFor('karigar')[0].id, true, 'theek hai');
     } },
   { title: 'Settlement, approved by both', hl: '.phone',
-    text: 'The agent drafts the settlement from the ledger: ₹3,727.50 labour, and the 8 mg gold difference carried forward. It cannot be altered or based on stale numbers. The karigar approves it.',
+    text: 'The agent drafts the settlement from the ledger: ₹3,727.50 labour, and the 8 mg gold difference carried forward. The filings\' purity is still an estimate, so the settlement marks that part PROVISIONAL and both sign that too; estimated gold can never be converted to cash. It cannot be altered or based on stale numbers. The karigar approves it.',
     run: async () => { await approveAgent('PROPOSE_SETTLEMENT'); await karigarDecide(pendingFor('karigar')[0].id, true, 'हाँ ✔'); } },
   { title: 'Paid the same day', hl: '#card-account',
     text: 'The jeweller approves the payment (MOCK UPI: no real money moves) and the karigar confirms he received it. Labour owed is now ₹0, weeks earlier than a month-end settle-up.',

@@ -97,6 +97,7 @@ const VALIDATE = {
     need(['carry_forward', 'convert_to_cash'].includes(p.goldAction), 'goldAction must be carry_forward|convert_to_cash');
     if (p.goldAction === 'convert_to_cash') { assertInt('goldRatePaisePerG', p.goldRatePaisePerG, { min: 1 }); assertPaise('convertPaise', p.convertPaise); }
     assertPaise('payablePaise', p.payablePaise);
+    if (p.estimatedScrapFineUg !== undefined) assertInt('estimatedScrapFineUg', p.estimatedScrapFineUg, { min: 1 });
   },
   PAYMENT(p) {
     need(isId(p.settlement), 'settlement id required');
@@ -211,7 +212,7 @@ export function deriveState(chain, { today } = {}) {
   }
 
   // Balances, computed only from effective entries
-  let goldUg = 0, cashPaise = 0;
+  let goldUg = 0, cashPaise = 0, provisionalLots = 0, provisionalFineUg = 0;
   const jobViews = [];
   for (const j of jobs.values()) {
     const view = { id: j.id, design: j.issue.design, category: j.issue.category, dueDate: j.issue.dueDate, customerDate: j.issue.customerDate, issueStatus: j.voided ? 'voided' : j.issueStatus, pendingReturns: j.pendingReturns, flags: [] };
@@ -220,6 +221,8 @@ export function deriveState(chain, { today } = {}) {
       Object.assign(view, rec);
       goldUg += rec.balanceUg;
       cashPaise += rec.labourPaise;
+      provisionalLots += rec.provisionalLots;
+      provisionalFineUg += rec.provisionalFineUg;
       view.flags = jobFlags(view, today);
     }
     view.openDisputes = disputes.filter((d) => d.open && (d.target === j.id || j.returns.some((r) => r.id === d.target))).length;
@@ -257,6 +260,8 @@ export function deriveState(chain, { today } = {}) {
     accountId: genesis?.account, parties, terms,
     accountOpen: chain.length > 0 && statusOf(chain[0].item.id) === 'approved',
     goldBalanceUg: goldUg, cashBalancePaise: cashPaise,
+    // scrap lots whose purity is still an estimate, and the fine gold resting on them
+    provisionalLots, provisionalFineUg,
     jobs: jobViews, pending, disputes, settlements,
     effectiveIds: order.filter((id) => effective(id) && GOLD_OR_MONEY.has(items.get(id).item.statement.type)).sort(),
     statusOf, isEffective: effective, get: (id) => items.get(id), order,
@@ -328,9 +333,13 @@ function checkSemantics(state, item) {
       break;
     case 'SETTLEMENT': {
       // A settlement must exactly match what the ledger says right now. It cannot be proposed on stale numbers.
+      // Estimated scrap purity is never turned into money: wait for the refiner's result.
+      if (state.provisionalLots > 0 && p.goldAction === 'convert_to_cash')
+        fail('ESTIMATED_SCRAP', 'gold resting on an estimated scrap purity cannot be converted to cash; record the refiner result first');
       const want = proposeSettlementFigures(state, p.goldAction, p.goldRatePaisePerG);
       if (canonical(p.covers) !== canonical(want.covers)) fail('STALE_SETTLEMENT', 'the ledger changed since this settlement was drawn up; propose it again');
-      for (const k of ['goldBalanceUg', 'cashBalancePaise', 'convertPaise', 'payablePaise'])
+      // Carrying gold forward on an estimate is allowed, but the estimated part must be in the signed figures.
+      for (const k of ['goldBalanceUg', 'cashBalancePaise', 'convertPaise', 'payablePaise', 'estimatedScrapFineUg'])
         if ((p[k] ?? 0) !== (want[k] ?? 0)) fail('SETTLEMENT_MISMATCH', `${k}: proposed ${p[k]}, ledger says ${want[k]}`);
       if (state.pending.some((x) => GOLD_OR_MONEY.has(x.type))) fail('PENDING_ENTRIES', 'approve or reject pending gold/money entries before settling');
       if (state.disputes.some((d) => d.open)) fail('OPEN_DISPUTE', 'resolve open disputes before settling');
@@ -350,6 +359,8 @@ function checkSemantics(state, item) {
 /** Figures for a new settlement, computed from the current effective entries. */
 export function proposeSettlementFigures(state, goldAction = 'carry_forward', goldRatePaisePerG) {
   const out = { covers: state.effectiveIds, goldBalanceUg: state.goldBalanceUg, cashBalancePaise: state.cashBalancePaise, goldAction };
+  // Both parties sign how much of the gold figure is still an estimate, so it is never mistaken for final.
+  if (state.provisionalFineUg > 0) out.estimatedScrapFineUg = state.provisionalFineUg;
   let cash = state.cashBalancePaise;
   if (goldAction === 'convert_to_cash') {
     out.goldRatePaisePerG = goldRatePaisePerG;

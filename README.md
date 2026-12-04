@@ -48,7 +48,7 @@ signs      approves    nudges    approve    (to the mg)   approve
 ```bash
 git clone https://github.com/ayushman1511/sona-Khata.git
 cd sona-Khata
-npm test                         # 52 tests, no install step
+npm test                         # 54 tests, no install step
 python3 -m http.server 8766      # then open http://localhost:8766/app/
 ```
 
@@ -89,6 +89,7 @@ test/              node:test suites
 - `fine (µg) = weight (mg) × purity (‰)`
 - `loss = fine issued − fine returned`
 - `allowance = ⌈basis × wastage % ⌉`, rounded in the karigar's favour
+- Scrap whose purity is only an estimate keeps the gold balance **provisional** until the refiner reports. A settlement may carry that gold forward only if the estimated amount is in the figures both parties sign; it can never be converted to cash.
 
 Two things are configurable per account, because practice varies between shops: the basis (finished net weight or gold issued), and whether unused allowance is credited to the karigar.
 
@@ -122,10 +123,10 @@ All weights, rates and names in the app and tests are **synthetic**. No field da
 
 ### Testing
 
-`npm test` runs 52 tests on Node 20 and 22 in CI. They cover:
+`npm test` runs 54 tests on Node 20 and 22 in CI. They cover:
 - **Exact arithmetic:** hand-worked milligram and microgram cases, including a test that one extra milligram of 22K gold moves the balance by exactly 916 µg.
 - **Ledger integrity:** forgery, deletion, reordering and tampering are all detected.
-- **Approval rules:** no self-approval or double approval; stale or altered settlements are refused; overpayment is refused.
+- **Approval rules:** no self-approval or double approval; stale or altered settlements are refused; estimated scrap is never converted to cash; overpayment is refused.
 - **Offline merge:** copies merge correctly, and conflicts are reported rather than dropped.
 - **The approval gate:** agent actions never run without a human.
 

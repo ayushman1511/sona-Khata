@@ -100,7 +100,10 @@ test('settlement is blocked while entries are pending or a dispute is open', asy
 test('converting a gold balance to cash at a human-entered rate', async () => {
   const L = await setup();
   const job = await L.both('jeweller', 'ISSUE', { ...ISSUE_10G, wastageBp: 50 });
-  await L.both('jeweller', 'RETURN', RETURN_FULL(job));
+  const ret = await L.both('jeweller', 'RETURN', RETURN_FULL(job));
+  // estimated scrap purity is never converted to cash
+  await rejects(L.add('jeweller', 'SETTLEMENT', proposeSettlementFigures(deriveState(L.chain), 'convert_to_cash', 750_000)), 'ESTIMATED_SCRAP');
+  await L.both('jeweller', 'REFINER_RESULT', { job, returnId: ret, scrapIndex: 0, recoveredFineUg: 137_400, refiner: 'Test refinery' }); // refiner confirms the estimate
   let s = deriveState(L.chain);
   assert.equal(s.goldBalanceUg, 8_423); // karigar owes 8.423 mg fine
   const figs = proposeSettlementFigures(s, 'convert_to_cash', 750_000); // ₹7,500 per g fine (entered by a human)
@@ -146,6 +149,28 @@ test('refiner result replaces provisional scrap once both approve', async () => 
   const s = deriveState(L.chain);
   assert.equal(s.jobs[0].lossUg, 64_600);
   assert.ok(!s.jobs[0].flags.some((f) => f.code === 'PROVISIONAL_SCRAP'));
+});
+
+test('settlement on estimated scrap: carried forward only, with the estimate in the signed figures', async () => {
+  const L = await setup();
+  const job = await L.both('jeweller', 'ISSUE', ISSUE_10G);
+  const ret = await L.both('jeweller', 'RETURN', RETURN_FULL(job));
+  let s = deriveState(L.chain);
+  assert.equal(s.provisionalLots, 1);
+  assert.equal(s.provisionalFineUg, 137_400); // 150 mg filings x 916
+  const figs = proposeSettlementFigures(s);
+  assert.equal(figs.estimatedScrapFineUg, 137_400);
+  // leaving the estimate out of the signed figures (or understating it) is refused
+  const { estimatedScrapFineUg, ...hidden } = figs;
+  await rejects(L.add('jeweller', 'SETTLEMENT', hidden), 'SETTLEMENT_MISMATCH');
+  await rejects(L.add('jeweller', 'SETTLEMENT', { ...figs, estimatedScrapFineUg: 1 }), 'SETTLEMENT_MISMATCH');
+  await L.both('jeweller', 'SETTLEMENT', figs);
+  // once the refiner reports, no estimate is left and later settlements carry none
+  await L.both('jeweller', 'REFINER_RESULT', { job, returnId: ret, scrapIndex: 0, recoveredFineUg: 130_000, refiner: 'Test refinery' });
+  s = deriveState(L.chain);
+  assert.equal(s.provisionalFineUg, 0);
+  assert.equal(proposeSettlementFigures(s).estimatedScrapFineUg, undefined);
+  assert.ok((await verifyChain(L.chain)).ok);
 });
 
 test('flags: excess wastage, overdue, customer date risk (rule-based, phrased as "please review")', async () => {
