@@ -25,6 +25,9 @@ const todayIso = () => new Date(Date.now() - new Date().getTimezoneOffset() * 60
 const addDays = (iso, n) => new Date(Date.parse(iso) + n * 864e5).toISOString().slice(0, 10);
 
 // Fields that belong to the account currently on screen. They are swapped in and out of S.accounts.
+// Bump when a ledger rule changes in a way that can invalidate demo data saved by an older version.
+// v2: settlements must state estimated scrap gold (estimatedScrapFineUg).
+const DATA_VERSION = 2;
 const ACC_FIELDS = ['keys', 'jChain', 'kChain', 'chat', 'lang', 'vpa', 'conflicts', 'online', 'prefs', 'spoken'];
 const freshAccountFields = () => ({ keys: null, jChain: [], kChain: [], chat: [], lang: 'hi', vpa: 'karigar@mockupi', conflicts: [], online: true, prefs: {}, spoken: [] });
 
@@ -33,6 +36,7 @@ let S = {
   accounts: {}, current: null, adding: false,
   shop: null, jewellerKey: null,
   today: todayIso(), simFail: false, phoneTab: 'chat', autoSpeak: false, verify: null,
+  dataVersion: DATA_VERSION, staleData: false,
 };
 const gate = new ApprovalGate({ onChange: () => render() });
 const seenKeys = new Set();
@@ -164,6 +168,15 @@ async function boot() {
       S.prefs = {}; S.spoken = [];
       S.accounts = {}; S.current = id; stash();
     }
+    // Demo data saved under older rules may no longer verify. Say so plainly instead of showing "FAILED" later.
+    if ((saved.dataVersion ?? 1) < DATA_VERSION) {
+      stash();
+      for (const acc of Object.values(S.accounts)) {
+        if (acc.jChain?.length && !(await L.verifyChain(acc.jChain)).ok) { S.staleData = true; break; }
+      }
+      S.dataVersion = DATA_VERSION;
+      await persist();
+    }
   }
   document.addEventListener('click', onClick);
   document.addEventListener('submit', onSubmit);
@@ -174,12 +187,18 @@ async function boot() {
 }
 
 // ------------------------------------------------------------------ render
+function staleBanner() {
+  return S.staleData ? `<div class="banner warn"><b>This demo data was saved by an older version of the app.</b>
+    A ledger rule has changed since (settlements now state any gold that rests on estimated scrap purity), so some old entries no longer verify.
+    All demo data is synthetic. <button class="small danger" data-act="reset">Reset and start fresh</button></div>` : '';
+}
+
 function render() {
   const root = $('#root');
   const hasAccounts = Object.keys(S.accounts).length > 0 || S.current;
   if (!hasAccounts) { root.innerHTML = renderWelcome(); renderTour(); return; }
   stash();
-  const dash = renderDashboard();
+  const dash = staleBanner() + renderDashboard();
   if (S.adding || !S.current) {
     root.innerHTML = `<div>${dash}${renderSetup()}</div>${phonePlaceholder()}`;
     renderTour(); return;
